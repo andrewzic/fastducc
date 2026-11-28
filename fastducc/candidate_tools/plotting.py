@@ -3316,9 +3316,20 @@ def render_obs_exemplar_and_top_event_summaries(
                     logger.warning("[ObsPlots] Could not read %s: %s", full_csv, exc)
                     comp_rows = []
 
-                for ev_rank, erow in enumerate(comp_rows[:n_top], start=1):
-                    ev_src = str(erow.get("srcname", srcname)).strip() or srcname
-                    ev_beam = str(erow.get("beam", erow.get("max_snr_beam", ex_beam))).strip()
+                seen_ev_keys = set()
+                ev_rank = 0
+                for erow in comp_rows:
+                    if ev_rank >= n_top:
+                        break
+                    ev_src = str(erow.get("srcname") or srcname).strip() or srcname
+                    ev_beam = ""
+                    for bcol in ("beam", "max_snr_beam", "beam_ids"):
+                        bval = str(erow.get(bcol) or "").strip()
+                        if bval and bval.lower() not in ("nan", "none"):
+                            ev_beam = bval.split(",")[0].strip()
+                            break
+                    if not ev_beam:
+                        ev_beam = ex_beam
                     ev_dm = None
                     for col in ("dm", "best_dm", "DM"):
                         if erow.get(col) not in (None, "", "nan", "None"):
@@ -3337,6 +3348,16 @@ def render_obs_exemplar_and_top_event_summaries(
                                     break
                             except (TypeError, ValueError):
                                 pass
+                    ev_key = (
+                        str(erow.get("event_id") or "").strip(),
+                        normalise_beam(ev_beam),
+                        round(ev_dm, 2) if ev_dm is not None else None,
+                        round(ev_time, 3) if ev_time is not None else None,
+                    )
+                    if ev_key in seen_ev_keys:
+                        continue
+                    seen_ev_keys.add(ev_key)
+                    ev_rank += 1
                     ev_x = int(float(erow["x"])) if erow.get("x") not in (None, "", "nan", "None") else None
                     ev_y = int(float(erow["y"])) if erow.get("y") not in (None, "", "nan", "None") else None
 
