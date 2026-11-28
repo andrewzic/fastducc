@@ -3149,7 +3149,7 @@ def render_obs_exemplar_and_top_event_summaries(
     without modifying or removing any raw HDF5 files.
     """
     import csv
-    from fastducc.candidate_store import CandidateStore, normalise_beam, parse_trial_h5_filename
+    from fastducc.candidate_store import CandidateStore, normalise_beam, parse_candidate_h5_filename
 
     kind_norm = str(kind).strip().lower()
     if out_tab is None or len(out_tab) == 0:
@@ -3168,7 +3168,7 @@ def render_obs_exemplar_and_top_event_summaries(
         hp = Path(p)
         if not hp.is_file():
             continue
-        meta = parse_trial_h5_filename(hp)
+        meta = parse_candidate_h5_filename(hp)
         b_key = normalise_beam(meta.get("beam", ""))
         dm_meta = meta.get("dm")
         if b_key:
