@@ -576,20 +576,23 @@ def run_pipeline(args):
     cfg.dm_trials = dm_trials
     cfg.is_dm_search = (args.dm_max > args.dm_min) or (args.dm_list is not None and len(args.dm_list) > 1) or (len(dm_trials) > 1)
 
-    # MAKE CHUNKS HAVE OVERLAP TO ACCOUNT FOR DISPERSIVE DELAYS
-    # for DM = 1000 and 0.6-1GHz band, DM delay is ~7 s.
-    # So a 10s buffer around each chunk should be sufficient
-    buffer_overlap = 10.0 #s
+    # Ensure each interior chunk carries a right-hand halo large enough for causal
+    # dedispersion delays without inflating VRAM footprint unnecessarily
+    chunk_size = max(1, args.chunk_size)
+    buffer_overlap = 10.0  # s
     buffer_overlap_samps = int(buffer_overlap / dt)
     max_dm = max(dm_trials)
+    max_delay_samps = 0
     if max_dm > 0.0:
         _, channel_freqs, _ = ms_utils.get_channel_lambdas(cfg.msname)
         max_delay_samps = dedisp.get_dm_samps(channel_freqs, max_dm, dt)
         if max_delay_samps + 1 > buffer_overlap_samps:
             buffer_overlap_samps = max_delay_samps + 1
-            logger.info(f"Adjusted buffer_overlap_samps to {buffer_overlap_samps} samples ({buffer_overlap_samps * dt:.2f} s) to accommodate max trial DM {max_dm:.2f}")
+            logger.info(
+                f"Adjusted buffer_overlap_samps to {buffer_overlap_samps} samples "
+                f"({buffer_overlap_samps * dt:.2f} s) for max trial DM {max_dm:.2f}"
+            )
 
-    chunk_size = max(1, args.chunk_size)
     if chunk_size < 2 * buffer_overlap_samps:
         logger.warning(f"chunk_size {chunk_size} is smaller than 2 * buffer_overlap_samps {2*buffer_overlap_samps}.")
     
@@ -598,6 +601,14 @@ def run_pipeline(args):
     )
     log_memory("After get_scan_aware_chunk_bounds (casacore)")
     logger.info(f"Defined {len(chunk_bounds)} scan-aware chunks across {len(np.unique(scan_per_time_idx))} scans.")
+
+    # Non-overlapping core length per chunk (excludes right-hand halo owned by next chunk)
+    chunk_nt_cores = []
+    for ci, (s, e) in enumerate(chunk_bounds):
+        if ci + 1 < len(chunk_bounds) and chunk_bounds[ci + 1][0] <= e:
+            chunk_nt_cores.append(int(chunk_bounds[ci + 1][0] - s))
+        else:
+            chunk_nt_cores.append(int(e - s + 1))
 
     # Pre-compute scan_id_str for each chunk
     chunk_scan_ids = []
@@ -615,19 +626,21 @@ def run_pipeline(args):
     # Filter by scan_id or max_chunks if requested
     if args.scan_id:
         filtered = [
-            (b, s) for b, s in zip(chunk_bounds, chunk_scan_ids)
+            (b, s, nc) for b, s, nc in zip(chunk_bounds, chunk_scan_ids, chunk_nt_cores)
             if str(args.scan_id) in str(s)
         ]
         if len(filtered) == 0:
             logger.warning(f"No chunks matched scan_id '{args.scan_id}'. Available scans: {set(chunk_scan_ids)}")
         else:
-            chunk_bounds = [b for b, s in filtered]
-            chunk_scan_ids = [s for b, s in filtered]
+            chunk_bounds = [b for b, s, nc in filtered]
+            chunk_scan_ids = [s for b, s, nc in filtered]
+            chunk_nt_cores = [nc for b, s, nc in filtered]
             logger.info(f"Filtered to {len(chunk_bounds)} chunks matching scan '{args.scan_id}'.")
 
     if args.max_chunks > 0 and len(chunk_bounds) > args.max_chunks:
         chunk_bounds = chunk_bounds[:args.max_chunks]
         chunk_scan_ids = chunk_scan_ids[:args.max_chunks]
+        chunk_nt_cores = chunk_nt_cores[:args.max_chunks]
         logger.info(f"Limited to first {len(chunk_bounds)} chunks.")
 
     def _process_chunks(client=None):
@@ -687,18 +700,19 @@ def run_pipeline(args):
                     with ThreadPoolExecutor(max_workers=1) as io_pool:
                         s0, e0 = chunk_bounds[0]
                         next_fut = io_pool.submit(_load_one, s0, e0)
-                        for ci, ((start, end), scan_id_str) in enumerate(zip(chunk_bounds, chunk_scan_ids)):
+                        for ci, ((start, end), scan_id_str, nt_core) in enumerate(zip(chunk_bounds, chunk_scan_ids, chunk_nt_cores)):
                             preloaded = next_fut.result()
                             if ci + 1 < len(chunk_bounds):
                                 sn, en = chunk_bounds[ci + 1]
                                 next_fut = io_pool.submit(_load_one, sn, en)
                             logger.info(
-                                "[%s] Chunk %d/%d (%d..%d, scan %s) across %d DM trial(s)...",
+                                "[%s] Chunk %d/%d (%d..%d, core=%d, scan %s) across %d DM trial(s)...",
                                 cfg.device.upper(),
                                 ci + 1,
                                 len(chunk_bounds),
                                 start,
                                 end,
+                                nt_core,
                                 scan_id_str,
                                 len(dm_trials),
                             )
@@ -712,6 +726,7 @@ def run_pipeline(args):
                                 scan_id_str,
                                 chunk_times,
                                 preloaded_data=preloaded,
+                                nt_core=nt_core,
                             )
                             times, cube, welford_data = res[0], res[1], res[2]
                             sid = res[3] if len(res) > 3 else scan_id_str
@@ -719,11 +734,11 @@ def run_pipeline(args):
                 finally:
                     t_io.close()
             else:
-                for (start, end), scan_id_str in zip(chunk_bounds, chunk_scan_ids):
-                    logger.info(f"[Serial] Chunk {start}..{end} (scan {scan_id_str}) across {len(dm_trials)} DM trials...")
+                for (start, end), scan_id_str, nt_core in zip(chunk_bounds, chunk_scan_ids, chunk_nt_cores):
+                    logger.info(f"[Serial] Chunk {start}..{end} (core={nt_core}, scan {scan_id_str}) across {len(dm_trials)} DM trials...")
                     chunk_times = unique_times[start:end+1]
                     res = fd_core.process_chunk_task(
-                        cfg, ms_base, candidates_dir, start, end, scan_id_str, chunk_times
+                        cfg, ms_base, candidates_dir, start, end, scan_id_str, chunk_times, nt_core=nt_core
                     )
                     times, cube, welford_data = res[0], res[1], res[2]
                     sid = res[3] if len(res) > 3 else scan_id_str
@@ -731,8 +746,8 @@ def run_pipeline(args):
             return agg_list
         else:
             # Dask parallel workers execution
-            futures = [client.submit(fd_core.process_chunk_task, cfg, ms_base, candidates_dir, s, e, scan_id_str, unique_times[s:e+1])
-                       for ((s, e), scan_id_str) in zip(chunk_bounds, chunk_scan_ids)]
+            futures = [client.submit(fd_core.process_chunk_task, cfg, ms_base, candidates_dir, s, e, scan_id_str, unique_times[s:e+1], None, nt_core)
+                       for ((s, e), scan_id_str, nt_core) in zip(chunk_bounds, chunk_scan_ids, chunk_nt_cores)]
             total = len(futures)
             logger.info(f"[Dask] Submitted {total} chunk tasks across {len(dm_trials)} DM trials. Monitoring progress...")
             completed = 0

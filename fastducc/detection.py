@@ -36,13 +36,16 @@ def boxcar_search_time(
     elif valid_mask.shape != (Ny, Nx):
         raise ValueError("valid_mask must be shape (Ny, Nx)")
 
-    # High-pass in time per pixel (optional)
+    # High-pass in time per pixel over valid samples only (optional)
     data = cube.astype(np.float64, copy=False)
+    invalid_pix = (cube == 0.0) | (~np.isfinite(cube))
     if subtract_mean_per_pixel:
-        mean_map = data.mean(axis=0, keepdims=True)
-        data = data - mean_map
-        # Re-zero data where raw cube is 0.0 or NaN to prevent mean subtraction from creating fake signal on zero-padded samples
-        data = np.where((cube == 0.0) | np.isnan(cube), 0.0, data)
+        valid_pix = ~invalid_pix
+        valid_cnt = np.maximum(np.sum(valid_pix, axis=0, keepdims=True), 1)
+        mean_map = np.sum(np.where(valid_pix, data, 0.0), axis=0, keepdims=True) / valid_cnt
+        data = np.where(invalid_pix, 0.0, data - mean_map)
+    else:
+        data = np.where(invalid_pix, 0.0, data)
 
     # Convert widths
     dt = float(np.median(np.diff(times))) if len(times) > 1 else 1.0
@@ -68,8 +71,12 @@ def boxcar_search_time(
 
     mask3 = valid_mask[None, :, :]  # broadcast helper
 
-    # Precompute all-zero frames once across time axis
+    # Precompute all-zero frames and per-pixel validity cumulative sums for O(1) window gating
     is_zero_frame = np.all(cube == 0.0, axis=(1, 2))
+    zero_frame_csum = np.zeros(T + 1, dtype=np.int32)
+    zero_frame_csum[1:] = np.cumsum(is_zero_frame, dtype=np.int32)
+    invalid_pix_csum = np.zeros((T + 1, Ny, Nx), dtype=np.int32)
+    invalid_pix_csum[1:] = np.cumsum(invalid_pix, axis=0, dtype=np.int32)
 
     for w in widths_samples:
         if w > T:
@@ -82,20 +89,16 @@ def boxcar_search_time(
             snr = np.empty_like(S)
             if use_local_threshold:
                 for t0 in range(T_eff):
+                    t1 = t0 + w
+                    if (zero_frame_csum[t1] - zero_frame_csum[t0]) > 0:
+                        snr[t0, :, :] = 0.0
+                        continue
                     mu_loc, sigma_loc = kernels._local_mean_std_2d(
                         S[t0], valid_mask=valid_mask, window_size=local_window_size
                     )
                     snr[t0, :, :] = (S[t0, :, :] - mu_loc) / sigma_loc
-
-                    # Zero out SNR for zero-padded or invalid frames/pixels
-                    c_idx = t0 + (w // 2)
-                    t1 = t0 + w
-                    if is_zero_frame[c_idx] or np.any(is_zero_frame[t0:t1]):
-                        snr[t0, :, :] = 0.0
-                    else:
-                        mean_w = np.mean(cube[t0:t1], axis=0)
-                        zero_pix = (cube[c_idx] == 0.0) | np.isnan(cube[c_idx]) | (mean_w == 0.0) | np.isnan(mean_w)
-                        snr[t0, zero_pix] = 0.0
+                    invalid_in_win = (invalid_pix_csum[t1] - invalid_pix_csum[t0]) > 0
+                    snr[t0, invalid_in_win] = 0.0
             else:
                 # Compute a spatial sigma per time window
                 if spatial_estimator == "mad":
@@ -107,33 +110,27 @@ def boxcar_search_time(
 
                 # SNR: S / sigma_w[t]
                 for t0 in range(T_eff):
+                    t1 = t0 + w
+                    if (zero_frame_csum[t1] - zero_frame_csum[t0]) > 0:
+                        snr[t0, :, :] = 0.0
+                        continue
                     s = sigma_w[t0]
                     if s <= 0 or not np.isfinite(s):
                         s = 1.0
                     snr[t0, :, :] = S[t0, :, :] / s
-
-                    # Zero out SNR for zero-padded or invalid frames/pixels
-                    c_idx = t0 + (w // 2)
-                    t1 = t0 + w
-                    if is_zero_frame[c_idx] or np.any(is_zero_frame[t0:t1]):
-                        snr[t0, :, :] = 0.0
-                    else:
-                        mean_w = np.mean(cube[t0:t1], axis=0)
-                        zero_pix = (cube[c_idx] == 0.0) | np.isnan(cube[c_idx]) | (mean_w == 0.0) | np.isnan(mean_w)
-                        snr[t0, zero_pix] = 0.0
+                    invalid_in_win = (invalid_pix_csum[t1] - invalid_pix_csum[t0]) > 0
+                    snr[t0, invalid_in_win] = 0.0
 
         elif std_mode == "temporal_per_pixel":
             snr = kernels._temporal_std_snr(data, csum, csum2, w)  # (T_eff, Ny, Nx)
             T_eff = snr.shape[0]
             for t0 in range(T_eff):
-                c_idx = t0 + (w // 2)
                 t1 = t0 + w
-                if is_zero_frame[c_idx] or np.any(is_zero_frame[t0:t1]):
+                if (zero_frame_csum[t1] - zero_frame_csum[t0]) > 0:
                     snr[t0, :, :] = 0.0
                 else:
-                    mean_w = np.mean(cube[t0:t1], axis=0)
-                    zero_pix = (cube[c_idx] == 0.0) | np.isnan(cube[c_idx]) | (mean_w == 0.0) | np.isnan(mean_w)
-                    snr[t0, zero_pix] = 0.0
+                    invalid_in_win = (invalid_pix_csum[t1] - invalid_pix_csum[t0]) > 0
+                    snr[t0, invalid_in_win] = 0.0
         else:
             raise ValueError(f"Unknown std_mode='{std_mode}'")
 

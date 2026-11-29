@@ -191,6 +191,7 @@ def iter_chunk_dirty_cubes_direct_raster(
     sigma_min: float = 1.1,
     sigma_max: float = 2.6,
     min_valid_channels: int = 24,
+    min_valid_bw_frac: float = dedisp.DEFAULT_MIN_VALID_BW_FRAC,
     min_uv_distance_m: Optional[float] = None,
     uv_threshold: float = 0.0,
     pad_radius: int = 6,
@@ -238,6 +239,25 @@ def iter_chunk_dirty_cubes_direct_raster(
         )
 
     nbl, nchan, nt = vis_3d.shape
+    chan_valid = dedisp.compute_raw_channel_valid_mask(
+        wgt_3d, vis_3d=vis_3d, uvw_3d=uvw_3d, min_uv_distance_m=min_uv_distance_m
+    )
+
+    def _mask_invalid_cube_frames(cube_obj: Any, valid_t: np.ndarray, *, on_device: bool) -> Any:
+        if np.all(valid_t):
+            return cube_obj
+        invalid_t = ~valid_t
+        if on_device:
+            cube_obj[cp.asarray(invalid_t)] = cp.float32(0.0)
+        else:
+            cube_obj[invalid_t] = np.float32(0.0)
+        return cube_obj
+
+    def _chan_to_subband_map(subband_offsets: np.ndarray) -> np.ndarray:
+        mapping = np.empty(nchan, dtype=np.int32)
+        for s in range(len(subband_offsets) - 1):
+            mapping[int(subband_offsets[s]) : int(subband_offsets[s + 1])] = s
+        return mapping
     eff_pix_rad = float(pixsize_x)
     use_subbanded = (
         eff_dedisp_mode == "subbanded"
@@ -309,6 +329,7 @@ def iter_chunk_dirty_cubes_direct_raster(
                     n_subbands=eff_nsub,
                 )
                 coarse_groups = _order_coarse_groups_dm0_first(dm_list, plan.coarse_dms)
+                chan_to_sub = _chan_to_subband_map(plan.subband_offsets)
                 eff_pad = int(pad_radius)
                 if str(raster_mode).strip().lower() in ("wgridder", "ducc_wgridder"):
                     kpar = gpu_raster.select_ducc_kernel_params(
@@ -410,6 +431,17 @@ def iter_chunk_dirty_cubes_direct_raster(
                                     return_host=not bool(return_device),
                                 )
                                 del d_vis_active
+                                total_delays = intra_delays + inter_delays[chan_to_sub]
+                                valid_t = dedisp.compute_dedisp_valid_time_mask_from_chan_mask(
+                                    chan_valid,
+                                    total_delays,
+                                    min_valid_channels=int(min_valid_channels),
+                                    min_valid_bw_frac=float(min_valid_bw_frac),
+                                    nt_out=nt,
+                                )
+                                cube = _mask_invalid_cube_frames(
+                                    cube, valid_t, on_device=bool(return_device)
+                                )
                             yield dm_val, cube
                     finally:
                         del d_active_dga
@@ -457,6 +489,21 @@ def iter_chunk_dirty_cubes_direct_raster(
                             return_host=not bool(return_device),
                         )
                         del d_uv_half
+                        total_delays = (
+                            dedisp.get_dm_delays(chan_freq, float(dm_val), float(dt), align_to=align_to)
+                            if float(dm_val) != 0.0
+                            else np.zeros(nchan, dtype=np.int64)
+                        )
+                        valid_t = dedisp.compute_dedisp_valid_time_mask_from_chan_mask(
+                            chan_valid,
+                            total_delays,
+                            min_valid_channels=int(min_valid_channels),
+                            min_valid_bw_frac=float(min_valid_bw_frac),
+                            nt_out=nt,
+                        )
+                        cube = _mask_invalid_cube_frames(
+                            cube, valid_t, on_device=bool(return_device)
+                        )
                     yield dm_val, cube
         finally:
             ws.release()
@@ -482,6 +529,7 @@ def iter_chunk_dirty_cubes_direct_raster(
             n_subbands=eff_nsub,
         )
         coarse_groups = _order_coarse_groups_dm0_first(dm_list, plan.coarse_dms)
+        chan_to_sub = _chan_to_subband_map(plan.subband_offsets)
         eff_pad = int(pad_radius)
         if str(raster_mode).strip().lower() in ("wgridder", "ducc_wgridder"):
             kpar = gpu_raster.select_ducc_kernel_params(
@@ -563,6 +611,15 @@ def iter_chunk_dirty_cubes_direct_raster(
                     corfunc_v=cfv_host,
                     nthreads=max(1, int(nthreads)),
                 )
+                total_delays = intra_delays + inter_delays[chan_to_sub]
+                valid_t = dedisp.compute_dedisp_valid_time_mask_from_chan_mask(
+                    chan_valid,
+                    total_delays,
+                    min_valid_channels=int(min_valid_channels),
+                    min_valid_bw_frac=float(min_valid_bw_frac),
+                    nt_out=nt,
+                )
+                cube = _mask_invalid_cube_frames(cube, valid_t, on_device=False)
                 yield dm_val, cube
             del active_dga
     else:
@@ -603,6 +660,19 @@ def iter_chunk_dirty_cubes_direct_raster(
                 corfunc_v=cfv_host,
                 nthreads=max(1, int(nthreads)),
             )
+            total_delays = (
+                dedisp.get_dm_delays(chan_freq, float(dm_val), float(dt), align_to=align_to)
+                if float(dm_val) != 0.0
+                else np.zeros(nchan, dtype=np.int64)
+            )
+            valid_t = dedisp.compute_dedisp_valid_time_mask_from_chan_mask(
+                chan_valid,
+                total_delays,
+                min_valid_channels=int(min_valid_channels),
+                min_valid_bw_frac=float(min_valid_bw_frac),
+                nt_out=nt,
+            )
+            cube = _mask_invalid_cube_frames(cube, valid_t, on_device=False)
             yield dm_val, cube
 
 

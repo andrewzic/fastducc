@@ -960,7 +960,10 @@ def _process_variance_chunk_dm(
         do_highpass = cfg.var_highpass_cutoff_sec > 0
         alphas = np.zeros(len(times), dtype=np.float64)
         if do_highpass:
-            ema_mean = np.nanmean(cube, axis=0, dtype=np.float64)
+            valid_hp = np.isfinite(cube) & (cube != 0.0)
+            valid_cnt = np.sum(valid_hp, axis=0)
+            valid_sum = np.sum(np.where(valid_hp, cube.astype(np.float64, copy=False), 0.0), axis=0)
+            ema_mean = np.where(valid_cnt > 0, valid_sum / np.maximum(valid_cnt, 1), np.nan)
             last_t = np.nan
             dt_median = np.median(np.diff(times)) if len(times) > 1 else 0.0
             for i, t in enumerate(times):
@@ -1099,6 +1102,7 @@ def _process_boxcar_chunk_dm(
     uvw_3d: np.ndarray | None = None,
     is_gpu_cube: bool = False,
     get_host_cube=None,
+    nt_core: int | None = None,
 ) -> list[dict]:
     """Process boxcar detection for a single trial DM on a chunk."""
     box_root = chunk_root + "_boxcar"
@@ -1161,6 +1165,8 @@ def _process_boxcar_chunk_dm(
                 ny_nx=(cube.shape[1], cube.shape[2]),
                 cube=cube
             )
+        if nt_core is not None and 0 < int(nt_core) < len(times):
+            final_dets = [d for d in final_dets if int(d.get("t0_idx", 0)) < int(nt_core)]
         if len(final_dets) > 0:
             annotated = ducc_wcs.annotate_candidates_with_sky_coords(
                 msname=cfg.msname, final_detections=final_dets,
@@ -1228,6 +1234,7 @@ def process_chunk_task(
     scan_id_str: str = "",
     chunk_times: np.ndarray | None = None,
     preloaded_data: tuple | None = None,
+    nt_core: int | None = None,
 ):
     """
     Worker task: load the chunk data from MS once (or reuse preloaded_data),
@@ -1254,6 +1261,11 @@ def process_chunk_task(
     welford_by_dm = {}
     cube_dm0 = None
     scan_suffix = f"_scan_{scan_id_str}" if scan_id_str else ""
+    eff_nt_core = (
+        min(int(nt_core), len(times))
+        if (nt_core is not None and int(nt_core) > 0)
+        else len(times)
+    )
 
     # Tracking candidates at DM=0 for (RACS - PSRCAT) IPS suppression
     dm0_var_cands = []
@@ -1355,12 +1367,17 @@ def process_chunk_task(
 
         # ---------------------------------------------------------------------
         # 1. Variance search: on each trial DM (if cfg.enable_var)
+        #    Slice to [:eff_nt_core] so trailing chunk overlap halo is neither
+        #    double-counted across chunks nor polluted by dedispersion edges.
         # ---------------------------------------------------------------------
         if cfg.enable_var:
+            def _get_host_cube_core() -> np.ndarray:
+                return _get_host_cube()[:eff_nt_core]
+
             welford_agg, var_cands = _process_variance_chunk_dm(
                 cfg=cfg,
-                times=times,
-                cube=cube,
+                times=times[:eff_nt_core],
+                cube=cube[:eff_nt_core],
                 dm_val=dm_val,
                 chunk_root=chunk_root,
                 scan_id_str=scan_id_str,
@@ -1372,18 +1389,18 @@ def process_chunk_task(
                 psrcat_coords=psrcat_coords,
                 dm0_var_cands=dm0_var_cands,
                 chan_freq=chan_freq,
-                vis_3d=vis_3d,
-                wgt_3d=wgt_3d,
-                uvw_3d=uvw_3d,
+                vis_3d=vis_3d[:, :, :eff_nt_core],
+                wgt_3d=wgt_3d[:, :, :eff_nt_core],
+                uvw_3d=uvw_3d[:, :, :eff_nt_core],
                 is_gpu_cube=use_gpu_detection,
-                get_host_cube=_get_host_cube,
+                get_host_cube=_get_host_cube_core,
             )
             welford_by_dm[dm_val] = welford_agg
             if dm_val == 0.0:
                 dm0_var_cands = var_cands
 
             if (dm_val == 0.0 or cube_dm0 is None) and cfg.save_full_var_lightcurves:
-                cube_dm0 = _get_host_cube().copy()
+                cube_dm0 = _get_host_cube_core().copy()
 
         # ---------------------------------------------------------------------
         # 2. Boxcar search: applied to ALL DMs (if cfg.enable_boxcar)
@@ -1409,6 +1426,7 @@ def process_chunk_task(
                 uvw_3d=uvw_3d,
                 is_gpu_cube=use_gpu_detection,
                 get_host_cube=_get_host_cube,
+                nt_core=eff_nt_core,
             )
             if dm_val == 0.0:
                 dm0_box_cands = box_cands
@@ -1421,6 +1439,6 @@ def process_chunk_task(
     del vis_3d, wgt_3d, uvw_3d
 
     if cfg.save_full_var_lightcurves:
-        return times, cube_dm0, welford_by_dm, scan_id_str
+        return times[:eff_nt_core], cube_dm0, welford_by_dm, scan_id_str
     else:
-        return times, None, welford_by_dm, scan_id_str
+        return times[:eff_nt_core], None, welford_by_dm, scan_id_str

@@ -129,8 +129,12 @@ def welford_update_cube_gpu(
         do_highpass = float(var_highpass_cutoff_sec) > 0.0
         alphas_host = np.zeros(T, dtype=np.float64)
         if do_highpass:
-            # Matches core._process_variance_chunk_dm EMA initialisation (nanmean over time)
-            d_ema = cp.nanmean(d_c32, axis=0, dtype=cp.float64)
+            # Initialise EMA from valid (finite, non-zero) samples only
+            d_valid_hp = cp.isfinite(d_c32) & (d_c32 != 0.0)
+            d_valid_cnt = cp.sum(d_valid_hp, axis=0)
+            d_valid_sum = cp.sum(cp.where(d_valid_hp, d_c32.astype(cp.float64), 0.0), axis=0)
+            d_ema = cp.where(d_valid_cnt > 0, d_valid_sum / cp.maximum(d_valid_cnt, 1), cp.nan)
+            del d_valid_hp, d_valid_cnt, d_valid_sum
             dt_median = float(np.median(np.diff(times))) if len(times) > 1 else 0.0
             last_t = np.nan
             for i, t_val in enumerate(times):
@@ -357,12 +361,16 @@ def boxcar_search_and_nms_gpu(
         d_invalid_pix_csum = cp.zeros((T + 1, Ny, Nx), dtype=cp.int32)
         cp.cumsum(d_invalid_pix.astype(cp.int32), axis=0, out=d_invalid_pix_csum[1:])
 
-        # Optional per-pixel temporal mean subtraction (matching detection.boxcar_search_time)
+        # Optional per-pixel temporal mean subtraction over valid samples only
         d_data = d_c32.astype(cp.float64)
         if subtract_mean_per_pixel:
-            d_mean_map = cp.mean(d_data, axis=0, keepdims=True)
+            d_valid_pix = ~d_invalid_pix
+            d_valid_cnt = cp.maximum(cp.sum(d_valid_pix, axis=0, keepdims=True), 1)
+            d_mean_map = cp.sum(cp.where(d_valid_pix, d_data, 0.0), axis=0, keepdims=True) / d_valid_cnt
             d_data = cp.where(d_invalid_pix, 0.0, d_data - d_mean_map)
-            del d_mean_map
+            del d_valid_pix, d_valid_cnt, d_mean_map
+        else:
+            d_data = cp.where(d_invalid_pix, 0.0, d_data)
 
         d_csum = cp.zeros((T + 1, Ny, Nx), dtype=cp.float64)
         cp.cumsum(d_data, axis=0, out=d_csum[1:])

@@ -433,21 +433,23 @@ def grid_chunk_cube(
     allow_nshift: bool = True,
     double_precision_accumulation: bool = False,
     min_valid_channels: int = 24,
+    min_valid_bw_frac: float = 0.9,
     min_uv_distance_m: float | None = None,
 ) -> np.ndarray:
     """
     Grid an in-memory visibility chunk into a dirty image time cube for a specified trial DM.
     Supports in-memory dedispersion and exact per-channel UVW baseline migration gridding.
     """
+    from fastducc import dedisp as _dedisp
+
     if min_uv_distance_m is not None and min_uv_distance_m > 0:
         uv_dist_m = np.hypot(uvw_3d[:, 0, :], uvw_3d[:, 1, :])
         wgt_3d = np.where(uv_dist_m[:, None, :] >= min_uv_distance_m, wgt_3d, np.float32(0.0))
     nbl, nchan, nt = vis_3d.shape
     engine = None
     if dm != 0.0 or collapse_channels:
-        from fastducc.dedisp import DedispersionPlan, BruteForceDedisperser
-        plan = DedispersionPlan(chan_freq, dt, dm_min=dm, dm_max=dm)
-        engine = BruteForceDedisperser(plan, dm, align_to=align_to)
+        plan = _dedisp.DedispersionPlan(chan_freq, dt, dm_min=dm, dm_max=dm)
+        engine = _dedisp.BruteForceDedisperser(plan, dm, align_to=align_to)
         vis_dedisp, wgt_dedisp, eff_freq = engine.dedisperse_chunk(
             vis_3d, wgt_3d, iblock=0, collapse_channels=collapse_channels, nsubbands=nsubbands, use_history=False
         )
@@ -460,11 +462,16 @@ def grid_chunk_cube(
     freq_1chan = np.array([c_light], dtype=np.float64)
     freq_scale = (eff_freq[None, :, None] / c_light) if use_exact else None
 
-    # Vectorized precomputation of valid channel count per time snapshot
-    has_valid_raw_wgts = np.any(wgt_3d > 0.0, axis=0)  # (nchan, nt)
-    raw_valid_chans_per_t = np.count_nonzero(has_valid_raw_wgts, axis=0)  # (nt,)
-    req_chans = min(min_valid_channels, nchan) if min_valid_channels > 0 else 1
-
+    # Strict geometric and bandwidth-fraction validity mask per dedispersed timestamp
+    total_delays = engine.delays if engine is not None else np.zeros(nchan, dtype=np.int64)
+    valid_t = _dedisp.compute_dedisp_valid_time_mask(
+        wgt_3d,
+        total_delays,
+        vis_3d=vis_3d,
+        min_valid_channels=min_valid_channels,
+        min_valid_bw_frac=min_valid_bw_frac,
+        nt_out=nt,
+    )
     has_valid_dedisp_wgts = np.any(wgt_dedisp > 0.0, axis=0)
     dedisp_valid_chans_per_t = np.count_nonzero(has_valid_dedisp_wgts, axis=0)
 
@@ -473,14 +480,9 @@ def grid_chunk_cube(
     dirty_buf = np.empty((npix_x, npix_y), dtype=dirty_dtype)
 
     for t_idx in range(nt):
-        if collapse_channels:
-            if (raw_valid_chans_per_t[t_idx] < req_chans) or (dedisp_valid_chans_per_t[t_idx] < 1):
-                cube[t_idx, :, :] = 0.0
-                continue
-        else:
-            if dedisp_valid_chans_per_t[t_idx] < req_chans:
-                cube[t_idx, :, :] = 0.0
-                continue
+        if (not valid_t[t_idx]) or (dedisp_valid_chans_per_t[t_idx] < 1):
+            cube[t_idx, :, :] = 0.0
+            continue
 
         vis_snap = vis_dedisp[:, :, t_idx]
         wgt_snap = wgt_dedisp[:, :, t_idx]
@@ -620,6 +622,7 @@ def grid_chunk_uv_cube(
     allow_nshift: bool = True,
     double_precision_accumulation: bool = False,
     min_valid_channels: int = 24,
+    min_valid_bw_frac: float = 0.9,
     min_uv_distance_m: float | None = None,
 ) -> np.ndarray:
     """
@@ -630,15 +633,16 @@ def grid_chunk_uv_cube(
     """
     if ducc0 is None:
         raise ImportError("ducc0 is required for vis2grid UV gridding.")
+    from fastducc import dedisp as _dedisp
+
     if min_uv_distance_m is not None and min_uv_distance_m > 0:
         uv_dist_m = np.hypot(uvw_3d[:, 0, :], uvw_3d[:, 1, :])
         wgt_3d = np.where(uv_dist_m[:, None, :] >= min_uv_distance_m, wgt_3d, np.float32(0.0))
     nbl, nchan, nt = vis_3d.shape
     engine = None
     if dm != 0.0 or collapse_channels:
-        from fastducc.dedisp import DedispersionPlan, BruteForceDedisperser
-        plan = DedispersionPlan(chan_freq, dt, dm_min=dm, dm_max=dm)
-        engine = BruteForceDedisperser(plan, dm, align_to=align_to)
+        plan = _dedisp.DedispersionPlan(chan_freq, dt, dm_min=dm, dm_max=dm)
+        engine = _dedisp.BruteForceDedisperser(plan, dm, align_to=align_to)
         vis_dedisp, wgt_dedisp, eff_freq = engine.dedisperse_chunk(
             vis_3d, wgt_3d, iblock=0, collapse_channels=collapse_channels, nsubbands=nsubbands, use_history=False
         )
@@ -651,11 +655,15 @@ def grid_chunk_uv_cube(
     freq_1chan = np.array([c_light], dtype=np.float64)
     freq_scale = (eff_freq[None, :, None] / c_light) if use_exact else None
 
-    # Vectorized precomputation of valid channel count per time snapshot
-    has_valid_raw_wgts = np.any(wgt_3d > 0.0, axis=0)  # (nchan, nt)
-    raw_valid_chans_per_t = np.count_nonzero(has_valid_raw_wgts, axis=0)  # (nt,)
-    req_chans = min(min_valid_channels, nchan) if min_valid_channels > 0 else 1
-
+    total_delays = engine.delays if engine is not None else np.zeros(nchan, dtype=np.int64)
+    valid_t = _dedisp.compute_dedisp_valid_time_mask(
+        wgt_3d,
+        total_delays,
+        vis_3d=vis_3d,
+        min_valid_channels=min_valid_channels,
+        min_valid_bw_frac=min_valid_bw_frac,
+        nt_out=nt,
+    )
     has_valid_dedisp_wgts = np.any(wgt_dedisp > 0.0, axis=0)
     dedisp_valid_chans_per_t = np.count_nonzero(has_valid_dedisp_wgts, axis=0)
 
@@ -669,14 +677,9 @@ def grid_chunk_uv_cube(
     grid_buf = np.empty((nu, nv), dtype=grid_dtype)
 
     for t_idx in range(nt):
-        if collapse_channels:
-            if (raw_valid_chans_per_t[t_idx] < req_chans) or (dedisp_valid_chans_per_t[t_idx] < 1):
-                cube[t_idx, :, :] = 0.0
-                continue
-        else:
-            if dedisp_valid_chans_per_t[t_idx] < req_chans:
-                cube[t_idx, :, :] = 0.0
-                continue
+        if (not valid_t[t_idx]) or (dedisp_valid_chans_per_t[t_idx] < 1):
+            cube[t_idx, :, :] = 0.0
+            continue
 
         vis_snap = vis_dedisp[:, :, t_idx]
         wgt_snap = wgt_dedisp[:, :, t_idx]

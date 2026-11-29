@@ -15,6 +15,119 @@ from fastducc.constants import K_DM as _K_DM_MHZ
 # (4.148808e3 MHz^2 pc^-1 cm^3 s = 4.148808e-3 GHz^2 pc^-1 cm^3 s)
 K_DM = _K_DM_MHZ * 1e-6
 
+# Default minimum fraction of active unflagged channels required at a dedispersed timestamp
+DEFAULT_MIN_VALID_BW_FRAC = 0.9
+
+
+def compute_raw_channel_valid_mask(
+    wgt_3d: np.ndarray,
+    *,
+    vis_3d: Optional[np.ndarray] = None,
+    uvw_3d: Optional[np.ndarray] = None,
+    min_uv_distance_m: Optional[float] = None,
+) -> np.ndarray:
+    """
+    Compute per-channel, per-timestamp validity mask ``(nchan, nt)`` from raw
+    visibility weights, optional visibilities, and optional minimum UV cut.
+    """
+    wgt = np.asarray(wgt_3d)
+    if wgt.ndim != 3:
+        raise ValueError(f"wgt_3d must be 3D (nbl, nchan, nt); got shape {wgt.shape}.")
+    good = (wgt > 0.0) & np.isfinite(wgt)
+    if vis_3d is not None:
+        vis = np.asarray(vis_3d)
+        good &= np.isfinite(vis.real) & np.isfinite(vis.imag)
+    if uvw_3d is not None and min_uv_distance_m is not None and float(min_uv_distance_m) > 0.0:
+        uvw = np.asarray(uvw_3d)
+        uv_ok = np.hypot(uvw[:, 0, :], uvw[:, 1, :]) >= float(min_uv_distance_m)
+        good &= uv_ok[:, None, :]
+    return np.any(good, axis=0)
+
+
+def compute_dedisp_valid_time_mask_from_chan_mask(
+    chan_valid: np.ndarray,
+    delays: np.ndarray,
+    *,
+    min_valid_channels: int = 24,
+    min_valid_bw_frac: float = DEFAULT_MIN_VALID_BW_FRAC,
+    nt_out: Optional[int] = None,
+) -> np.ndarray:
+    """
+    Compute per-output-timestamp validity mask ``(nt_out,)`` after applying
+    per-channel integer dispersion delays ``t_src = t + delays[c]``.
+
+    A timestamp ``t`` is valid if and only if:
+      1. Every active channel lies strictly in-bounds (``0 <= t + d < nt_in``),
+         eliminating partial-bandwidth chunk and scan edges.
+      2. At least ``max(req_chans, min_valid_bw_frac * median_active_chans)``
+         dedispersed channels have valid unflagged data, eliminating partial-
+         bandwidth transitions across flagged scan starts or internal gaps.
+    """
+    cv = np.asarray(chan_valid, dtype=bool)
+    if cv.ndim != 2:
+        raise ValueError(f"chan_valid must be 2D (nchan, nt_in); got shape {cv.shape}.")
+    nchan, nt_in = cv.shape
+    nt_eff = nt_in if nt_out is None else int(nt_out)
+    if nt_eff <= 0 or nchan <= 0 or nt_in <= 0:
+        return np.zeros(max(0, nt_eff), dtype=bool)
+
+    delays_arr = np.asarray(delays, dtype=np.int64)
+    if delays_arr.ndim != 1 or delays_arr.shape[0] != nchan:
+        raise ValueError(f"delays length ({delays_arr.shape}) must match nchan ({nchan}).")
+
+    active_chans = np.any(cv, axis=1)
+    if not np.any(active_chans):
+        return np.zeros(nt_eff, dtype=bool)
+
+    active_delays = delays_arr[active_chans]
+    max_pos_delay = max(0, int(np.max(active_delays)))
+    max_neg_delay = max(0, int(np.max(-active_delays)))
+    t_idx = np.arange(nt_eff, dtype=np.int64)
+    geom_ok = (t_idx >= max_neg_delay) & (t_idx < (nt_in - max_pos_delay))
+
+    req_chans = min(int(min_valid_channels), nchan) if int(min_valid_channels) > 0 else 1
+    raw_cnt = np.count_nonzero(cv, axis=0)
+    valid_raw = raw_cnt[raw_cnt >= req_chans]
+    if valid_raw.size == 0:
+        return np.zeros(nt_eff, dtype=bool)
+    ref_chans = float(np.median(valid_raw))
+
+    dedisp_cnt = np.zeros(nt_eff, dtype=np.int32)
+    for c in np.flatnonzero(active_chans):
+        d = int(delays_arr[c])
+        t_lo = max(0, -d)
+        t_hi = min(nt_eff, nt_in - d)
+        if t_hi > t_lo:
+            dedisp_cnt[t_lo:t_hi] += cv[c, t_lo + d : t_hi + d]
+
+    bw_frac = float(min_valid_bw_frac)
+    min_bw_chans = (bw_frac * ref_chans) if bw_frac > 0.0 else 0.0
+    return geom_ok & (dedisp_cnt >= req_chans) & (dedisp_cnt >= min_bw_chans)
+
+
+def compute_dedisp_valid_time_mask(
+    wgt_3d: np.ndarray,
+    delays: np.ndarray,
+    *,
+    vis_3d: Optional[np.ndarray] = None,
+    uvw_3d: Optional[np.ndarray] = None,
+    min_uv_distance_m: Optional[float] = None,
+    min_valid_channels: int = 24,
+    min_valid_bw_frac: float = DEFAULT_MIN_VALID_BW_FRAC,
+    nt_out: Optional[int] = None,
+) -> np.ndarray:
+    """Convenience wrapper combining raw channel validity and dedispersed time masking."""
+    chan_valid = compute_raw_channel_valid_mask(
+        wgt_3d, vis_3d=vis_3d, uvw_3d=uvw_3d, min_uv_distance_m=min_uv_distance_m
+    )
+    return compute_dedisp_valid_time_mask_from_chan_mask(
+        chan_valid,
+        delays,
+        min_valid_channels=min_valid_channels,
+        min_valid_bw_frac=min_valid_bw_frac,
+        nt_out=nt_out,
+    )
+
 # Attempt to import from craco if available
 try:
     from craco.preprocess import Dedisp as CracoDedisp
