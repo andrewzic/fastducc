@@ -516,7 +516,8 @@ def lightcurve_from_dynspec(
     if ds is None or ds.data is None or ds.time is None:
         return None
     data = np.asarray(ds.data, dtype=np.float32)
-    t_arr = np.asarray(ds.time, dtype=np.float64).ravel()
+    t_src = ds.time_raw if ds.time_raw is not None else ds.time
+    t_arr = np.asarray(t_src, dtype=np.float64).ravel()
     if data.ndim != 2 or data.shape[0] == 0 or t_arr.size == 0:
         return None
     n_t = min(data.shape[0], t_arr.size)

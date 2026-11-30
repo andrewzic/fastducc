@@ -220,7 +220,11 @@ def _prepare_dynspec_for_summary(
         if ds_raw_times is not None and ds_raw_times.size == n_target and t_start is not None and np.isfinite(t_start):
             ds_t_slice = ds_raw_times - float(t_start)
         elif ds_rel_times is not None and ds_rel_times.size == n_target:
-            ds_t_slice = ds_rel_times
+            if n_target > 0 and abs(float(ds_rel_times[0])) > 1e6:
+                t_ref = float(t_start) if (t_start is not None and np.isfinite(t_start) and abs(float(t_start)) > 1e6) else float(ds_rel_times[0])
+                ds_t_slice = ds_rel_times - t_ref
+            else:
+                ds_t_slice = ds_rel_times
         else:
             ds_t_slice = np.arange(n_target, dtype=np.float64) * tsamp_s
 

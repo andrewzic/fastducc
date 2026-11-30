@@ -453,7 +453,7 @@ def _write_obs_variance_h5(
         for cid, ds_res in raw_ds.items():
             obs_dynspecs[str(cid)] = DynamicSpectrum(
                 data=np.asarray(ds_res["data"], dtype=np.float32),
-                time=np.asarray(ds_res["time_raw"], dtype=np.float64),
+                time=np.asarray(ds_res["time"], dtype=np.float64),
                 freq=np.asarray(ds_res["freq"], dtype=np.float64),
                 time_raw=np.asarray(ds_res["time_raw"], dtype=np.float64),
             )
