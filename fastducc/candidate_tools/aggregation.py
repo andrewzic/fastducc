@@ -956,6 +956,7 @@ def aggregate_observation_from_super_summaries(
             "scan_ids": ",".join(scan_ids),
             "beams_all": ",".join(sorted([b for b in beams_union if b])),
             "max_snr_scan_id": best_scan,
+            "origin_ms": str(best.get("origin_ms", "") or best.get("msname", "") or ""),
         }
 
         if kind == "boxcar":
@@ -987,7 +988,7 @@ def aggregate_observation_from_super_summaries(
     cols = [
         "source_id","srcname","ra_deg","dec_deg","ra_hms","dec_dms","dm","dm_all",
         "max_snr","max_snr_time_center","max_snr_beam",
-        "max_snr_scan_id",
+        "max_snr_scan_id","origin_ms",
         "n_scans","scan_ids","beams_all",
     ]
     if kind == "boxcar":

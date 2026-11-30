@@ -30,12 +30,12 @@ def candidates_to_astropy_table(annotated: List[Dict[str, Any]]) -> Table:
             "srcname","x","y","l","m","ra_rad","dec_rad","ra_deg","dec_deg",
             "ra_hms","dec_dms","dm","snr","width_samples",
             "time_start","time_end","time_center","duration",
-            "t0_idx","t1_idx_excl","center_idx","scan_id","phase_center_field"
+            "t0_idx","t1_idx_excl","center_idx","scan_id","phase_center_field","origin_ms"
         ], dtype=[
             str, int,int,float,float,float,float,float,float,
             "U20","U20",float,float,int,
             float,float,float,float,
-            int,int,int,int,"U64"
+            int,int,int,int,"U64","U128"
         ])
 
     def col(key, default=np.nan):
@@ -71,6 +71,7 @@ def candidates_to_astropy_table(annotated: List[Dict[str, Any]]) -> Table:
     center_idx   = np.array(col("center_idx", default=np.int64(-1)), dtype=np.int64)
 
     field_name   = np.array(col("phase_center_field", default=""), dtype=str)
+    origin_ms    = np.array(col("origin_ms", default=""), dtype=str)
 
     t = Table()
     t["srcname"] = srcname
@@ -96,6 +97,7 @@ def candidates_to_astropy_table(annotated: List[Dict[str, Any]]) -> Table:
     t["center_idx"]  = center_idx
     t["scan_id"]     = scan_id
     t["phase_center_field"] = field_name
+    t["origin_ms"]   = origin_ms
 
     return t
 

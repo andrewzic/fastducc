@@ -507,6 +507,44 @@ class DynamicSpectrum:
 # ---------------------------------------------------------------------------
 
 
+def lightcurve_from_dynspec(
+    ds: Optional[DynamicSpectrum],
+    *,
+    width_samples: int = 1,
+) -> Optional[Lightcurve]:
+    """Collapse a dynamic spectrum across frequency to produce a 1D lightcurve."""
+    if ds is None or ds.data is None or ds.time is None:
+        return None
+    data = np.asarray(ds.data, dtype=np.float32)
+    t_arr = np.asarray(ds.time, dtype=np.float64).ravel()
+    if data.ndim != 2 or data.shape[0] == 0 or t_arr.size == 0:
+        return None
+    n_t = min(data.shape[0], t_arr.size)
+    data = data[:n_t]
+    t_arr = t_arr[:n_t]
+    finite = np.isfinite(data)
+    counts = np.sum(finite, axis=1)
+    flux = np.full(n_t, np.nan, dtype=np.float32)
+    flux_err = np.zeros(n_t, dtype=np.float32)
+    valid = counts > 0
+    if not np.any(valid):
+        return None
+    safe = np.where(finite, data, 0.0)
+    flux[valid] = (np.sum(safe[valid], axis=1) / counts[valid]).astype(np.float32)
+    # Estimate per-sample uncertainty from the standard error across valid channels.
+    multi = counts > 1
+    if np.any(multi):
+        diff = np.where(finite[multi], data[multi] - flux[multi, None], 0.0)
+        var_ch = np.sum(diff * diff, axis=1) / (counts[multi] - 1)
+        flux_err[multi] = np.sqrt(var_ch / counts[multi]).astype(np.float32)
+    return Lightcurve(
+        time=t_arr,
+        flux=flux,
+        flux_err=flux_err,
+        width_samples=max(1, int(width_samples)),
+    )
+
+
 def _append_csr_1d(
     grp: h5py.Group,
     arrays: Dict[str, np.ndarray],
@@ -1022,7 +1060,7 @@ class CandidateHDF5Writer:
             ff = arr.get("fullframe")
             if ff is not None and np.asarray(ff).size > 0:
                 ff_grp = self._h5.require_group("fullframes")
-                ff_grp.create_dataset(str(idx), data=np.asarray(ff, dtype=np.float32), **ckw)
+                ff_grp.create_dataset(str(idx), data=np.asarray(ff, dtype=np.float16), **ckw)
 
             ds_obj = arr.get("dynspec")
             if ds_obj is not None:
@@ -1164,6 +1202,12 @@ class CandidateRecord:
     @property
     def scan_id(self) -> str:
         return str(self._meta.get("scan_id", ""))
+
+    @property
+    def origin_ms(self) -> str:
+        store_ms = str(self._store._h5.attrs.get("ms_base", "")) if self._store._h5 is not None else ""
+        val = self._meta.get("origin_ms") or self._meta.get("msname") or store_ms or ""
+        return str(val)
 
     @property
     def cand_idx(self) -> int:
@@ -1310,9 +1354,12 @@ class CandidateRecord:
 
     @property
     def lightcurve(self) -> Optional[Lightcurve]:
-        """1D candidate lightcurve (boxcar / variance)."""
+        """1D candidate lightcurve (boxcar / variance), falling back to collapsed dynspec."""
         if "lightcurve" not in self._cache:
-            self._cache["lightcurve"] = self._store._read_lightcurve(self._index, self.width_samples)
+            lc = self._store._read_lightcurve(self._index, self.width_samples)
+            if lc is None and self.dynspec is not None:
+                lc = lightcurve_from_dynspec(self.dynspec, width_samples=self.width_samples)
+            self._cache["lightcurve"] = lc
         return self._cache["lightcurve"]
 
     @property
@@ -1975,6 +2022,8 @@ def is_valid_candidates_h5(path: Union[str, os.PathLike]) -> bool:
 
 def _record_to_writer_payload(rec: CandidateRecord, extra_meta: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     meta = dict(rec.meta)
+    if rec.origin_ms and not meta.get("origin_ms"):
+        meta["origin_ms"] = rec.origin_ms
     if extra_meta:
         meta.update(extra_meta)
     arr: Dict[str, Any] = {}

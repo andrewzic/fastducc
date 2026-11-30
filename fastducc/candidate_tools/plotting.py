@@ -48,6 +48,31 @@ from fastducc.candidate_tools.snippets import compute_candidate_local_rms
 _CONTINUUM_IMAGE_CACHE: Dict[str, tuple[np.ndarray, WCS, str]] = {}
 
 
+def _draw_detection_marker(
+    ax,
+    x: float,
+    *,
+    color: str = "crimson",
+    label: Optional[str] = None,
+    zorder: int = 6,
+) -> None:
+    """Draw a downward-facing triangle marker on the top spine at *x* without obscuring data."""
+    ax.plot(
+        [x],
+        [1.015],
+        marker="v",
+        color=color,
+        markersize=7.5,
+        markeredgecolor="white",
+        markeredgewidth=0.5,
+        linestyle="none",
+        transform=ax.get_xaxis_transform(),
+        clip_on=False,
+        zorder=zorder,
+        label=label,
+    )
+
+
 def get_cached_continuum_image(fits_path: str) -> Tuple[np.ndarray, WCS, str]:
     """
     Retrieve or load and cache a continuum reference image in memory.
@@ -422,7 +447,7 @@ def _plot_dynspec_panels(
     has_legend = False
     if np.isfinite(det_time_rel) and t_min_ds <= det_time_rel <= t_max_ds:
         det_lbl = "Detection centre (aligned to $f_{\\max}$)" if is_dedisp else "Detection centre"
-        ax_ds.axvline(det_time_rel, color="crimson", ls="--", lw=1.3, alpha=0.9, label=det_lbl)
+        _draw_detection_marker(ax_ds, det_time_rel, color="crimson", label=det_lbl)
         has_legend = True
         if (not is_dedisp) and cand_dm > 0.0:
             nu_top = max(f_min_ds, f_max_ds)
@@ -459,7 +484,7 @@ def _plot_dynspec_panels(
         beam_lc = np.nanmean(ds_clean, axis=1) * 1000.0  # mJy
     ax_beam_lc.plot(ds_t_slice, beam_lc, color="teal", lw=1.2)
     if np.isfinite(det_time_rel) and t_min_ds <= det_time_rel <= t_max_ds:
-        ax_beam_lc.axvline(det_time_rel, color="crimson", ls="--", lw=1.2, alpha=0.85)
+        _draw_detection_marker(ax_beam_lc, det_time_rel, color="crimson")
     ax_beam_lc.set_ylabel("Beamformed\n(mJy)", fontsize=8)
     ax_beam_lc.tick_params(labelbottom=False)
     ax_beam_lc.grid(True, alpha=0.3)
@@ -955,6 +980,7 @@ def save_candidate_summary(
         f"SBID: {sbid}\n"
         f"Beam: {beam}\n"        
         f"Scan: {scan}\n"
+        f"Origin MS: {candidate.get('origin_ms') or candidate.get('msname') or '—'}\n"
         f"Coord (J2000): {ra_hms} {dec_dms}\n"
         f"Coord (x,y): ({x:d}, {y:d})\n"
         f"iMJD: {imjd}\n"
@@ -1030,7 +1056,7 @@ def save_candidate_summary(
         if T_eff > 0:
             ax_lc.plot(rel_times_start_sm, lc_sm, color="tab:green", lw=1.6, label=f"Boxcar (w={w})", zorder=3)
             k_center = max(0, min(t0_idx, T_eff - 1))
-            ax_lc.axvline(rel_times_start_sm[k_center], color="crimson", ls="--", lw=1.0, zorder=4)
+            _draw_detection_marker(ax_lc, rel_times_start_sm[k_center], color="crimson")
         else:
             ax_lc.text(0.02, 0.92, f"w={w} > T; smoothed LC N/A",
                        transform=ax_lc.transAxes, ha="left", va="top", color="crimson")
@@ -1705,7 +1731,7 @@ def save_periodicity_candidate_summary(
             if spectrum_freqs is not None and len(spectrum_freqs) == len(spectrum_1d):
                 f_axis_mhz = (spectrum_freqs - f_hz) * 1e3
                 ax_lc.plot(f_axis_mhz, spec_norm, color="crimson", lw=1.6, label="On-Source Spin-Frequency Spectrum P(f)")
-                ax_lc.axvline(0.0, color="navy", ls="--", lw=1.2, label=f"f₀ = {f_hz:.6f} Hz")
+                _draw_detection_marker(ax_lc, 0.0, color="navy", label=f"f₀ = {f_hz:.6f} Hz")
                 ax_lc.set_xlabel("Spin Frequency Offset from f₀ (mHz)")
                 ax_lc.set_xlim(-20.0, 20.0)
             else:
@@ -1747,8 +1773,8 @@ def save_periodicity_candidate_summary(
             peak_b = int(candidate.get("best_b", np.argmax(p_norm) if p_norm is not None else 0))
             peak_phase1 = peak_b / float(max(1, nbins))
             peak_phase2 = peak_phase1 + 1.0
-            ax_lc.axvline(peak_phase1, color="crimson", ls="--", lw=1.2, label=f"Peak Phase ({peak_phase1:.3f})", zorder=4)
-            ax_lc.axvline(peak_phase2, color="crimson", ls="--", lw=1.2, zorder=4)
+            _draw_detection_marker(ax_lc, peak_phase1, color="crimson", label=f"Peak Phase ({peak_phase1:.3f})")
+            _draw_detection_marker(ax_lc, peak_phase2, color="crimson")
             # Highlight on-pulse phase intervals
             w_frac = width_bins / float(max(1, nbins))
             ax_lc.axvspan(peak_phase1, peak_phase1 + w_frac, color="tab:green", alpha=0.15, label="On-Pulse Window")
@@ -1820,6 +1846,7 @@ def save_periodicity_candidate_summary(
             f"SBID: {sbid}\n"
             f"Beam: {beam}\n"
             f"Scan: {scan}\n"
+            f"Origin MS: {candidate.get('origin_ms') or candidate.get('msname') or '—'}\n"
             f"Coord (J2000): {ra_hms} {dec_dms}\n"
             f"Coord (x,y): ({x:d}, {y:d})\n"
             f"Method: {method}\n"
@@ -2510,6 +2537,7 @@ def update_candidate_summary_with_dynspec(
         f"SBID: {sbid or '—'}\n"
         f"Beam: {beam or '—'}\n"
         f"Scan: {scan or '—'}\n"
+        f"Origin MS: {c_info.get('origin_ms') or c_info.get('msname') or '—'}\n"
         f"Coord (J2000): {ra_str} {dec_str}\n"
         f"iMJD: {imjd}\n"
         f"Det. time: {det_time_str}\n"
@@ -2554,7 +2582,7 @@ def update_candidate_summary_with_dynspec(
     if np.isfinite(det_time):
         t_det_rel = det_time - t_start
         if t_min_ds <= t_det_rel <= t_max_ds:
-            ax_lc.axvline(t_det_rel, color="crimson", ls="--", lw=1.2, alpha=0.85, zorder=4)
+            _draw_detection_marker(ax_lc, t_det_rel, color="crimson")
     ax_lc.set_xlabel("Time from Start (s)", fontsize=10)
     ax_lc.set_ylabel("Image Flux\n(mJy/beam)", fontsize=9)
     ax_lc.grid(True, alpha=0.3)
@@ -2817,7 +2845,7 @@ def render_candidate_summary_from_record(
         if np.isfinite(det_time):
             t_det_rel = det_time - t0
             if rel_t[0] <= t_det_rel <= rel_t[-1]:
-                ax_lc.axvline(t_det_rel, color="crimson", ls="--", lw=1.1, zorder=4, label="Detection")
+                _draw_detection_marker(ax_lc, t_det_rel, color="crimson", label="Detection")
         ax_lc.set_xlabel(f"Time from MJD {mjd0:.7f} (s)")
         ax_lc.set_ylabel("Flux density")
         ax_lc.grid(True, alpha=0.3)
@@ -2874,6 +2902,7 @@ def render_candidate_summary_from_record(
             f"  {len(ds_freqs)} ch | {f_min_ds:.1f}-{f_max_ds:.1f} MHz{rfi_tag}{uv_tag}"
         )
 
+    origin_ms = merged_meta.get("origin_ms") or record.origin_ms or "—"
     txt = (
         f"Name: {record.srcname or '—'}\n"
         f"Field: {record.field or '—'}\n"
@@ -2882,6 +2911,7 @@ def render_candidate_summary_from_record(
         f"SBID: {record.sbid or '—'}\n"
         f"Beam: {record.beam or '—'}\n"
         f"Scan: {record.scan_id or '—'}\n"
+        f"Origin MS: {origin_ms}\n"
         f"Coord (J2000): {ra_hms} {dec_dms}\n"
         f"Coord (x,y): ({record.x}, {record.y})\n"
         f"Det. time: {det_time_str}\n"

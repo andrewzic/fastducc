@@ -11,9 +11,11 @@ from fastducc.fd_types import Config
 from fastducc import filters, kernels, candidates, detection, imaging, catalogues, dynspec
 from fastducc.candidate_store import (
     CandidateHDF5Writer,
+    DynamicSpectrum,
     Lightcurve,
     build_trial_h5_path,
     is_valid_candidates_h5,
+    lightcurve_from_dynspec,
     merge_candidate_h5,
     normalise_beam,
 )
@@ -256,6 +258,7 @@ def finalise_welford_parallel(
                 for cand in annotated_var:
                     cand["scan_id"] = sid
                     cand["dm"] = dm_val
+                    cand["origin_ms"] = os.path.basename(cfg.msname)
                 
                 var_root = os.path.join(cfg.candidates_dir, f"{cfg.ms_base}_scan_{sid}{dm_suffix}_var")
                 t_var = candidates.candidates_to_astropy_table(annotated_var)
@@ -298,6 +301,7 @@ def finalise_welford_parallel(
             )
             for cand in annotated_var:
                 cand["dm"] = dm_val
+                cand["origin_ms"] = os.path.basename(cfg.msname)
 
             var_root = f"{cfg.all_prefix_root}{scan_tag}{dm_suffix}_var"
             t_var = candidates.candidates_to_astropy_table(annotated_var)
@@ -428,21 +432,53 @@ def _write_obs_variance_h5(
     sbid_str = str(meta_fn.get("sbid", ""))
     field_str = str(meta_fn.get("field", ""))
     wcs_full = _build_cfg_wcs_full(cfg)
+    origin_ms = os.path.basename(cfg.msname)
+
+    obs_dynspecs: dict[str, DynamicSpectrum] = {}
+    if cfg.msname and os.path.exists(cfg.msname):
+        targets = []
+        for cand in annotated_var:
+            ra_deg = float(cand.get("ra_deg", np.degrees(cand["ra_rad"])))
+            dec_deg = float(cand.get("dec_deg", np.degrees(cand["dec_rad"])))
+            targets.append({"id": cand["srcname"], "ra_deg": ra_deg, "dec_deg": dec_deg})
+        pol_str = "I" if getattr(cfg, "corr_mode", "stokes_i") == "stokes_i" else getattr(cfg, "single_pol", "XX")
+        min_uv_m = float(getattr(cfg, "min_uv_distance_m", 0.0) or 0.0)
+        raw_ds = dynspec.extract_phased_dynamic_spectra_from_ms(
+            cfg.msname,
+            targets,
+            pol=pol_str,
+            verbose=False,
+            min_uv_distance_m=min_uv_m,
+        )
+        for cid, ds_res in raw_ds.items():
+            obs_dynspecs[str(cid)] = DynamicSpectrum(
+                data=np.asarray(ds_res["data"], dtype=np.float32),
+                time=np.asarray(ds_res["time_raw"], dtype=np.float64),
+                freq=np.asarray(ds_res["freq"], dtype=np.float64),
+                time_raw=np.asarray(ds_res["time_raw"], dtype=np.float64),
+            )
 
     cand_metas = []
     cand_arrays = []
     for cand in annotated_var:
         y = int(cand["y"])
         x = int(cand["x"])
+        srcname = cand["srcname"]
         c_meta = dict(cand)
         c_meta.setdefault("beam", beam_str)
         c_meta.setdefault("sbid", sbid_str)
         c_meta.setdefault("field", field_str)
+        c_meta["origin_ms"] = origin_ms
         c_meta["dm"] = float(dm_val)
         c_meta["method"] = "variance"
         c_meta["var_highpass_cutoff_sec"] = float(cfg.var_highpass_cutoff_sec)
 
-        arr: dict = {"cut_on": _extract_2d_cutout(std_map_full, x, y, spatial_size)}
+        arr: dict = {
+            "cut_on": _extract_2d_cutout(std_map_full, x, y, spatial_size),
+            "fullframe": std_map_full,
+        }
+        if srcname in obs_dynspecs:
+            arr["dynspec"] = obs_dynspecs[srcname]
         if all_cube is not None and len(all_times) == all_cube.shape[0]:
             rms_full = candidates.compute_candidate_local_rms(
                 all_cube, cand, window_size=cfg.local_window_size, clip_sigma=cfg.rms_clip_sigma
@@ -453,6 +489,10 @@ def _write_obs_variance_h5(
                 flux_err=np.asarray(rms_full, dtype=np.float32),
                 width_samples=1,
             )
+        elif srcname in obs_dynspecs:
+            lc_fb = lightcurve_from_dynspec(obs_dynspecs[srcname], width_samples=1)
+            if lc_fb is not None:
+                arr["lightcurve"] = lc_fb
         cand_metas.append(c_meta)
         cand_arrays.append(arr)
 
@@ -677,10 +717,14 @@ def _export_variance_chunk_products(
             c_meta.setdefault("beam", beam_str)
             c_meta.setdefault("sbid", sbid_str)
             c_meta.setdefault("field", field_str)
+            c_meta["origin_ms"] = os.path.basename(cfg.msname)
             c_meta["method"] = "variance"
             c_meta["var_highpass_cutoff_sec"] = float(cfg.var_highpass_cutoff_sec)
 
-            arr: dict = {"cut_on": _extract_2d_cutout(std_map_partial, x, y, spatial_size=50)}
+            arr: dict = {
+                "cut_on": _extract_2d_cutout(std_map_partial, x, y, spatial_size=50),
+                "fullframe": std_map_partial,
+            }
             if cfg.save_var_lightcurves:
                 rms_full = candidates.compute_candidate_local_rms(
                     cube, cand, window_size=cfg.local_window_size, clip_sigma=cfg.rms_clip_sigma
@@ -824,9 +868,13 @@ def _export_boxcar_chunk_products(
             c_meta.setdefault("beam", beam_str)
             c_meta.setdefault("sbid", sbid_str)
             c_meta.setdefault("field", field_str)
+            c_meta["origin_ms"] = os.path.basename(cfg.msname)
             c_meta["method"] = "boxcar"
 
-            arr: dict = {"cut_on": _extract_2d_cutout(frame_disp, x, y, spatial_size=50)}
+            arr: dict = {
+                "cut_on": _extract_2d_cutout(frame_disp, x, y, spatial_size=50),
+                "fullframe": frame_disp,
+            }
             if cfg.save_box_lightcurves:
                 rms_full = candidates.compute_candidate_local_rms(
                     cube, cand, window_size=cfg.local_window_size, clip_sigma=cfg.rms_clip_sigma
@@ -1033,6 +1081,7 @@ def _process_variance_chunk_dm(
                 for cand in annotated_var:
                     cand["scan_id"] = scan_id_str
                     cand["dm"] = dm_val
+                    cand["origin_ms"] = os.path.basename(cfg.msname)
                     if "ra_deg" not in cand and "ra_rad" in cand:
                         cand["ra_deg"] = float(np.degrees(cand["ra_rad"]))
                     if "dec_deg" not in cand and "dec_rad" in cand:
@@ -1177,6 +1226,7 @@ def _process_boxcar_chunk_dm(
             for cand in annotated:
                 cand["scan_id"] = scan_id_str
                 cand["dm"] = dm_val
+                cand["origin_ms"] = os.path.basename(cfg.msname)
                 if "ra_deg" not in cand and "ra_rad" in cand:
                     cand["ra_deg"] = float(np.degrees(cand["ra_rad"]))
                 if "dec_deg" not in cand and "dec_rad" in cand:
