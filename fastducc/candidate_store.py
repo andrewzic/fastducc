@@ -1902,11 +1902,42 @@ class CandidateStore(Mapping):
         n = self.n_candidates
         if n == 0:
             return None
-        if h5_index is not None and 0 <= int(h5_index) < n:
-            return int(h5_index)
-
         meta = self.metadata
         names = set(meta.dtype.names or ())
+
+        if h5_index is not None and 0 <= int(h5_index) < n:
+            idx_cand = int(h5_index)
+            row_ok = True
+            has_numeric_pred = False
+            if beam and "beam" in names:
+                b_enc = _encode_fixed_str(normalise_beam(beam), 16)
+                if b_enc:
+                    row_ok &= bool(meta["beam"][idx_cand] == b_enc)
+                    has_numeric_pred = True
+            if dm is not None and np.isfinite(dm) and "dm" in names:
+                row_ok &= bool(np.isclose(meta["dm"][idx_cand], float(dm), rtol=1e-3, atol=0.05))
+                has_numeric_pred = True
+            if period_s is not None and np.isfinite(period_s) and period_s > 0 and "period_s" in names:
+                row_ok &= bool(np.isclose(meta["period_s"][idx_cand], float(period_s), rtol=1e-3, atol=1e-5))
+                has_numeric_pred = True
+            if time_center is not None and np.isfinite(time_center) and "time_center" in names:
+                row_ok &= bool(np.isclose(meta["time_center"][idx_cand], float(time_center), rtol=0.0, atol=1.0))
+                has_numeric_pred = True
+            if width_samples is not None and int(width_samples) > 0 and "width_samples" in names:
+                row_ok &= bool(int(meta["width_samples"][idx_cand]) == int(width_samples))
+                has_numeric_pred = True
+            if x is not None and y is not None and int(x) >= 0 and int(y) >= 0 and "x" in names and "y" in names:
+                row_ok &= bool(int(meta["x"][idx_cand]) == int(x) and int(meta["y"][idx_cand]) == int(y))
+                has_numeric_pred = True
+            if not has_numeric_pred and srcname and "srcname" in names:
+                row_ok &= bool(meta["srcname"][idx_cand] == _encode_fixed_str(srcname, 48))
+            if row_ok:
+                return idx_cand
+            logger.debug(
+                "CandidateStore.find_candidate_index: h5_index=%d failed metadata validation in '%s'; falling back to predicate match",
+                idx_cand,
+                self.path.name,
+            )
 
         if cand_idx is not None and "cand_idx" in names:
             hits = np.flatnonzero(meta["cand_idx"] == int(cand_idx))
@@ -1948,7 +1979,7 @@ class CandidateStore(Mapping):
             if hits.size > 0:
                 return int(hits[int(np.argmax(meta["snr"][hits]))])
 
-        if srcname and "srcname" in names:
+        if srcname and "srcname" in names and not (period_s is not None and np.isfinite(period_s) and period_s > 0):
             target = _encode_fixed_str(srcname, 48)
             hits = np.flatnonzero(meta["srcname"] == target)
             if hits.size > 0:
