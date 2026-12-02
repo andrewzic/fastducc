@@ -25,6 +25,7 @@ dependencies = [
 fastducc = "fastducc.cli:main"
 fastducc-run = "fastducc.fastducc_run:main"
 fastducc-cube = "fastducc.cube:main"
+fastducc-dynspec = "fastducc.dynspec:main"
 fastducc-periodicity = "fastducc.nufft_periodicity:run_periodicity"
 ducc-continuum-img = "fastducc.ducc_continuum_img:main"
 

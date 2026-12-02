@@ -2,25 +2,82 @@
 """
 dynspec.py - High-Performance In-Memory Phased Visibility Streaming Dynamic Spectrum Extraction
 
-Replaces disk-based CASA workflows with a fast in-memory streaming visibility engine:
-1. Reads Measurement Sets in streaming row chunks via casacore.tables.
-2. Applies conjugate geometric phasors to rotate the phase centre to candidate (l, m, n).
-3. Sums weighted unflagged visibilities on-the-fly to form phased Stokes I (or requested pol) dynamic spectra.
-4. Batches multiple candidates per beam simultaneously in a single sequential pass.
+Streams Measurement Set visibilities in row chunks via ``casacore.tables``, rotates the
+phase centre to one or more sky positions ``(l, m, n)``, and accumulates weighted unflagged
+visibilities in memory to form phased dynamic spectra (Stokes I or individual correlations).
+
+Python API
+----------
+Single source from a Measurement Set::
+
+    from fastducc.dynspec import extract_dynamic_spectrum
+
+    spec = extract_dynamic_spectrum(
+        ms_path="/path/to/beam13.uvsub.ms",
+        ra="18:01:45.4",
+        dec="-29:20:52.1",
+        cand_id="J180145.4-292052.1",
+        dm=115.45,
+        t_center=5278348912.85,
+        t_window_s=60.0,
+        rfi_mad_thresh=3.0,
+        dedisperse=True,
+        out_path="J180145.4-292052.1.ds",
+    )
+
+Catalogue of sources from a single Measurement Set::
+
+    from fastducc.dynspec import extract_catalogue_from_ms
+
+    specs = extract_catalogue_from_ms(
+        ms_path="/path/to/beam13.uvsub.ms",
+        catalogue="sources.csv",
+        beam="beam13",
+        out_dir="./dynspecs",
+    )
+
+Multi-beam observation catalogue (serial, Dask-local, or Dask-SLURM)::
+
+    from fastducc.dynspec import batch_extract_catalogue
+
+    summary = batch_extract_catalogue(
+        sbid="SB82418",
+        data_root="/fred/oz451/azic/data",
+        kind="boxcar",
+        sbid_subdir="native_combined",
+        parallel_mode="serial",
+    )
+
+Lower-level helpers for custom pipelines:
+- ``extract_phased_dynamic_spectra_from_ms``: batched single-pass streaming over a target list.
+- ``extract_phased_dynamic_spectra_from_chunk``: zero-I/O extraction from an in-memory chunk cube.
+- ``write_dynamic_spectrum_hdf5`` / ``load_dynamic_spectrum_hdf5``: standard ``.ds`` HDF5 I/O.
+- ``flag_dynspec_rfi_mad`` / ``dedisperse_dynamic_spectrum``: frequency-axis RFI flagging and dedispersion.
+- ``parse_skycoord`` / ``load_targets_from_catalogue``: coordinate and catalogue normalisation.
+
+CLI Usage
+---------
+Available via ``fastducc-dynspec``, ``python -m fastducc.dynspec``, or ``fastducc dynspec``::
+
+    fastducc-dynspec --ms beam13.uvsub.ms --ra 270.4393 --dec -29.3478 --dm 115.45 -o src.ds
+    fastducc-dynspec --ms beam13.uvsub.ms --catalogue sources.csv -o ./dynspecs/
+    fastducc-dynspec --sbid SB82418 --data-root /fred/oz451/azic/data --kind boxcar --sbid-subdir native_combined
 """
 
 from __future__ import annotations
 
+import argparse
 import collections
 import gc
 import logging
 import math
 import os
 import re
+import sys
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -445,6 +502,138 @@ def _compute_disjoint_slices(
 
 
 # =============================================================================
+# Coordinate & Time-Window Helpers
+# =============================================================================
+
+def parse_skycoord(
+    ra: Union[float, int, str, SkyCoord],
+    dec: Optional[Union[float, int, str]] = None,
+) -> SkyCoord:
+    """Parse sky coordinates from a ``SkyCoord``, decimal degrees, or sexagesimal strings.
+
+    Parameters
+    ----------
+    ra : float, int, str, or SkyCoord
+        Right Ascension in degrees (numeric or numeric string), sexagesimal string
+        (e.g. ``'18:01:45.4'`` or ``'18h01m45.4s'``), combined coordinate string
+        (when ``dec is None``), or an existing :class:`astropy.coordinates.SkyCoord`.
+    dec : float, int, or str, optional
+        Declination in degrees or sexagesimal string. Omit when ``ra`` is a
+        ``SkyCoord`` or combined coordinate string.
+
+    Returns
+    -------
+    SkyCoord
+        Validated ICRS sky coordinate.
+    """
+    if isinstance(ra, SkyCoord):
+        if dec is not None:
+            raise ValueError("Do not supply dec when ra is already a SkyCoord.")
+        sc = ra
+    elif dec is None:
+        if not isinstance(ra, str):
+            raise ValueError("dec is required unless ra is a SkyCoord or combined coordinate string.")
+        raw = ra.strip().replace(",", " ")
+        parts = raw.split()
+        if len(parts) != 2:
+            raise ValueError(
+                f"Expected a two-token coordinate string '<ra> <dec>', got {ra!r}"
+            )
+        return parse_skycoord(parts[0], parts[1])
+    else:
+        ra_num: Optional[float] = None
+        dec_num: Optional[float] = None
+        try:
+            ra_num = float(ra)
+            dec_num = float(dec)
+        except (TypeError, ValueError):
+            ra_num = None
+            dec_num = None
+
+        if ra_num is not None and dec_num is not None:
+            sc = SkyCoord(ra_num, dec_num, unit=(u.deg, u.deg))
+        else:
+            ra_s = str(ra).strip()
+            dec_s = str(dec).strip()
+            if not ra_s or not dec_s:
+                raise ValueError(f"Empty coordinate string: ra={ra!r}, dec={dec!r}")
+            if any(ch in ra_s.lower() for ch in ("h", ":")):
+                sc = SkyCoord(ra_s, dec_s, unit=(u.hourangle, u.deg))
+            else:
+                sc = SkyCoord(ra_s, dec_s, unit=(u.deg, u.deg))
+
+    ra_deg = float(sc.ra.deg)
+    dec_deg = float(sc.dec.deg)
+    if not (math.isfinite(ra_deg) and math.isfinite(dec_deg)):
+        raise ValueError(f"Non-finite coordinates: ra={ra!r}, dec={dec!r}")
+    if dec_deg < -90.0 or dec_deg > 90.0:
+        raise ValueError(f"Declination out of range [-90, 90]: {dec_deg}")
+    return sc
+
+
+def _coord_to_srcname(sc: SkyCoord) -> str:
+    """Format a SkyCoord as a compact IAU-style source label (``JHHMMSS.s±DDMMSS.s``)."""
+    ra_hms = sc.ra.hms
+    dec_dms = sc.dec.dms
+    sign = "-" if sc.dec.deg < 0 else "+"
+    return (
+        f"J{int(ra_hms.h):02d}{int(ra_hms.m):02d}{ra_hms.s:04.1f}"
+        f"{sign}{abs(int(dec_dms.d)):02d}{abs(int(dec_dms.m)):02d}{abs(dec_dms.s):04.1f}"
+    )
+
+
+def _to_raw_ms_seconds(t_val: float) -> float:
+    """Convert a timestamp in MJD (< 1e6) or CASA seconds (>= 1e6) to seconds since MJD 0."""
+    val = float(t_val)
+    if not math.isfinite(val):
+        raise ValueError(f"Timestamp must be finite, got {t_val!r}")
+    return val * 86400.0 if val < 1e6 else val
+
+
+def _normalise_time_range(
+    time_range: Optional[Tuple[float, float]] = None,
+    t_center: Optional[float] = None,
+    t_window_s: Optional[float] = None,
+) -> Optional[Tuple[float, float]]:
+    """Validate and convert an optional time window to ``(t_min_s, t_max_s)`` in CASA seconds."""
+    if time_range is not None and (t_center is not None or t_window_s is not None):
+        raise ValueError("Specify either time_range or (t_center, t_window_s), not both.")
+    if t_center is not None:
+        if t_window_s is None or float(t_window_s) <= 0.0:
+            raise ValueError("t_window_s must be positive when t_center is specified.")
+        tc_s = _to_raw_ms_seconds(t_center)
+        half_w = 0.5 * float(t_window_s)
+        return (tc_s - half_w, tc_s + half_w)
+    if t_window_s is not None:
+        raise ValueError("t_center must be specified when t_window_s is provided.")
+    if time_range is None:
+        return None
+    if len(time_range) != 2:
+        raise ValueError(f"time_range must be a 2-tuple (t_start, t_end), got {time_range!r}")
+    t0_s = _to_raw_ms_seconds(time_range[0])
+    t1_s = _to_raw_ms_seconds(time_range[1])
+    if t0_s >= t1_s:
+        raise ValueError(f"time_range start ({t0_s}) must be strictly less than end ({t1_s}).")
+    return (t0_s, t1_s)
+
+
+def _target_to_skycoord(tgt: Dict[str, Any]) -> SkyCoord:
+    """Resolve a target dictionary into a validated :class:`SkyCoord`."""
+    if "coord" in tgt and tgt["coord"] is not None:
+        return parse_skycoord(tgt["coord"])
+    if "ra_rad" in tgt and "dec_rad" in tgt:
+        return parse_skycoord(math.degrees(float(tgt["ra_rad"])), math.degrees(float(tgt["dec_rad"])))
+    if "ra_deg" in tgt and "dec_deg" in tgt:
+        return parse_skycoord(float(tgt["ra_deg"]), float(tgt["dec_deg"]))
+    if "ra" in tgt and "dec" in tgt:
+        return parse_skycoord(tgt["ra"], tgt["dec"])
+    raise ValueError(
+        f"Target {tgt.get('id', '<unknown>')} missing coordinates "
+        "(expected 'coord', ('ra_deg', 'dec_deg'), ('ra_rad', 'dec_rad'), or ('ra', 'dec'))."
+    )
+
+
+# =============================================================================
 # Core Phased Visibility Streaming Engine
 # =============================================================================
 
@@ -457,6 +646,7 @@ def extract_phased_dynamic_spectra_from_ms(
     n_threads: Optional[int] = None,
     datacolumn: str = "DATA",
     min_uv_distance_m: float = DEFAULT_MIN_UV_DISTANCE_M,
+    time_range: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Extract phased, baseline-averaged dynamic spectra directly from a Measurement Set in RAM
@@ -467,32 +657,37 @@ def extract_phased_dynamic_spectra_from_ms(
     ms_path : str or Path
         Path to the Measurement Set.
     targets : list of dict
-        Each dict must contain:
-          - 'id': candidate identifier (str or int)
-          - 'ra_deg': Right Ascension in degrees (float)
-          - 'dec_deg': Declination in degrees (float)
+        Each dict must contain ``'id'`` and coordinates via ``('ra_deg', 'dec_deg')``,
+        ``('ra_rad', 'dec_rad')``, ``('ra', 'dec')``, or ``'coord'`` (``SkyCoord``).
     chunk_rows : int, default 100000
         Number of MS rows to process per streaming iteration.
     pol : str, default "I"
-        Polarization to extract ("I", "XX", "YY", etc.).
+        Polarisation to extract ("I", "XX", "YY", etc.).
     verbose : bool, default True
         Enable progress reporting.
     n_threads : int, optional
         Number of parallel worker slices (defaults to min(16, os.cpu_count())).
+    datacolumn : str, default "DATA"
+        Measurement Set visibility column name or alias.
+    min_uv_distance_m : float, default DEFAULT_MIN_UV_DISTANCE_M
+        Minimum baseline UV distance in metres (set ``0.0`` to disable).
+    time_range : tuple of (float, float), optional
+        Optional inclusive ``(t_start, t_end)`` window in MJD (< 1e6) or raw CASA
+        seconds (>= 1e6). Chunks outside the window are skipped without reading visibilities.
 
     Returns
     -------
     dict
         Mapping cand_id -> dict with keys:
           - 'data': 2D float32 array (N_time, N_chan) of phased dynamic spectrum.
-          - 'time': 1D float64 array of elapsed seconds from observation start.
+          - 'time': 1D float64 array of elapsed seconds from extraction start.
           - 'time_raw': 1D float64 array of raw casacore timestamps (seconds since MJD 0).
           - 'time_mjd': 1D float64 array of MJD timestamps.
           - 'freq': 1D float64 array of channel frequencies in MHz.
           - 'ra_str': Formatted RA string for barycentring.
           - 'dec_str': Formatted Dec string for barycentring.
           - 'telescope': Telescope name (default: "ASKAP").
-          - 'pol': Polarization label (e.g. "Stokes I").
+          - 'pol': Polarisation label (e.g. "Stokes I").
           - 'cand_id': Target identifier.
     """
     if table is None:
@@ -506,6 +701,8 @@ def extract_phased_dynamic_spectra_from_ms(
 
     if not targets:
         return {}
+
+    norm_time_range = _normalise_time_range(time_range=time_range)
 
     t_start = time.time()
     if verbose:
@@ -538,7 +735,7 @@ def extract_phased_dynamic_spectra_from_ms(
     freq_mhz = freq_hz / 1e6
     freq_coeffs = (2.0 * np.pi / C_LIGHT * freq_hz).astype(np.float32)
 
-    # 3. Read Polarizations and determine combination weights
+    # 3. Read Polarisations and determine combination weights
     pol_tb = table(f"{ms_path}/POLARIZATION", readonly=True)
     try:
         corr_types = pol_tb.getcell("CORR_TYPE", 0)
@@ -577,12 +774,11 @@ def extract_phased_dynamic_spectra_from_ms(
 
     for k, tgt in enumerate(targets):
         c_id = tgt.get("id", f"cand_{k}")
-        ra_deg = float(tgt["ra_deg"])
-        dec_deg = float(tgt["dec_deg"])
-
-        sc = SkyCoord(ra_deg, dec_deg, unit="deg")
-        ra_rad = sc.ra.rad
-        dec_rad = sc.dec.rad
+        sc = _target_to_skycoord(tgt)
+        ra_deg = float(sc.ra.deg)
+        dec_deg = float(sc.dec.deg)
+        ra_rad = float(sc.ra.rad)
+        dec_rad = float(sc.dec.rad)
 
         l_k = np.cos(dec_rad) * np.sin(ra_rad - ra0)
         m_k = np.sin(dec_rad) * np.cos(dec0) - np.cos(dec_rad) * np.sin(dec0) * np.cos(ra_rad - ra0)
@@ -603,14 +799,28 @@ def extract_phased_dynamic_spectra_from_ms(
     try:
         nrows = tb.nrows()
         all_times = tb.getcol("TIME")
-        unique_times, time_indices = np.unique(all_times, return_inverse=True)
-        time_indices = time_indices.astype(np.int32)
+        if norm_time_range is not None:
+            t_min_s, t_max_s = norm_time_range
+            in_window = (all_times >= t_min_s) & (all_times <= t_max_s)
+            if not np.any(in_window):
+                raise ValueError(
+                    f"No MS timestamps in {ms_path.name} fall within time_range "
+                    f"[{t_min_s:.3f}, {t_max_s:.3f}] s "
+                    f"(MS spans [{float(np.min(all_times)):.3f}, {float(np.max(all_times)):.3f}] s)."
+                )
+            unique_times, win_inv = np.unique(all_times[in_window], return_inverse=True)
+            time_indices = np.full(nrows, -1, dtype=np.int32)
+            time_indices[in_window] = win_inv.astype(np.int32)
+        else:
+            unique_times, time_indices = np.unique(all_times, return_inverse=True)
+            time_indices = time_indices.astype(np.int32)
         ntime = len(unique_times)
 
         if verbose:
+            dt_med = float(np.median(np.diff(unique_times))) if ntime > 1 else 0.0
             logger.info(
-                f"MS contains {nrows:,} rows across {ntime:,} unique timestamps "
-                f"({nchan} channels, dt={np.median(np.diff(unique_times)):.3f}s)."
+                f"MS contains {nrows:,} rows; extracting {ntime:,} unique timestamps "
+                f"({nchan} channels, dt={dt_med:.3f}s)."
             )
 
         # Allocate Accumulators in RAM
@@ -661,11 +871,26 @@ def extract_phased_dynamic_spectra_from_ms(
             B = row_end - row_start
 
             t_chunk_idx = time_indices[row_start:row_end]
+            if norm_time_range is not None:
+                valid_mask = t_chunk_idx >= 0
+                if not np.any(valid_mask):
+                    continue
+                partial_chunk = not np.all(valid_mask)
+            else:
+                valid_mask = None
+                partial_chunk = False
+
             uvw = tb.getcol("UVW", row_start, B)
             data_raw = tb.getcol(data_col, row_start, B)
             flag_raw = tb.getcol("FLAG", row_start, B)
 
-            # Extract / combine requested polarizations
+            if partial_chunk and valid_mask is not None:
+                t_chunk_idx = t_chunk_idx[valid_mask]
+                uvw = uvw[valid_mask]
+                data_raw = data_raw[valid_mask]
+                flag_raw = flag_raw[valid_mask]
+
+            # Extract / combine requested polarisations
             if len(pol_indices) == 1:
                 p_idx = pol_indices[0]
                 data_r = data_raw[:, :, p_idx].real.astype(np.float32)
@@ -686,7 +911,7 @@ def extract_phased_dynamic_spectra_from_ms(
                 if np.any(short_mask):
                     flags = flags | short_mask[:, np.newaxis]
 
-            # Compute geometric dot products P = UVW @ target_vecs.T: shape (B, K)
+            # Compute geometric dot products P = UVW @ target_vecs.T: shape (B_eff, K)
             P = (uvw @ target_vecs.T).astype(np.float32)
 
             # Compute non-overlapping slice partitions for multi-threaded accumulation
@@ -694,6 +919,8 @@ def extract_phased_dynamic_spectra_from_ms(
 
             if use_1d_weights:
                 weights_raw = tb.getcol("WEIGHT", row_start, B)
+                if partial_chunk and valid_mask is not None:
+                    weights_raw = weights_raw[valid_mask]
                 if len(pol_indices) == 1:
                     weights = weights_raw[:, pol_indices[0]].astype(np.float32)
                 else:
@@ -703,6 +930,8 @@ def extract_phased_dynamic_spectra_from_ms(
                 )
             elif has_weight_spectrum:
                 ws_raw = tb.getcol("WEIGHT_SPECTRUM", row_start, B)
+                if partial_chunk and valid_mask is not None:
+                    ws_raw = ws_raw[valid_mask]
                 if len(pol_indices) == 1:
                     weights = ws_raw[:, :, pol_indices[0]].astype(np.float32)
                 else:
@@ -711,7 +940,7 @@ def extract_phased_dynamic_spectra_from_ms(
                     starts, ends, P, data_r, data_i, weights, flags, t_chunk_idx, freq_coeffs, numerators, denom
                 )
             else:
-                weights = np.ones(B, dtype=np.float32)
+                weights = np.ones(len(t_chunk_idx), dtype=np.float32)
                 _accumulate_chunk_1d_weights(
                     starts, ends, P, data_r, data_i, weights, flags, t_chunk_idx, freq_coeffs, numerators, denom
                 )
@@ -1137,12 +1366,18 @@ def discover_obs_catalogue(
     """Auto-discover the observation-level candidate summary catalogue for an SBID."""
     sbid_path = Path(sbid_dir)
     cand_dir = (sbid_path / sbid_subdir / "candidates") if sbid_subdir else (sbid_path / "candidates")
-    for stem_pat in (
+    stem_pats: List[str] = [
         f"*.{sbid}_obs_{kind}_super_summary",
         f"*.{sbid}_field_{kind}_super_summary",
+    ]
+    if sbid_subdir:
+        stem_pats.append(f"*.{sbid}_{sbid_subdir}_{kind}_super_summary")
+    stem_pats.extend([
         f"*_obs_{kind}_top_candidates",
         f"*_obs_{kind}_super_summary",
-    ):
+        f"*_{kind}_super_summary",
+    ])
+    for stem_pat in stem_pats:
         for ext in ("vot", "xml", "csv"):
             matches = sorted(cand_dir.glob(f"{stem_pat}.{ext}"))
             if matches:
@@ -1152,7 +1387,7 @@ def discover_obs_catalogue(
 
 def _parse_field_from_catalogue_path(cat_path: Path) -> str:
     m = re.match(
-        r"^(?P<field>[^.]+)\.SB\d{5,}_(?:obs|field)_[A-Za-z0-9_]+\.(?:vot|xml|csv)$",
+        r"^(?P<field>[^.]+)\.SB\d{5,}_(?:obs|field|native_combined)_[A-Za-z0-9_]+\.(?:vot|xml|csv)$",
         cat_path.name,
         re.IGNORECASE,
     )
@@ -1325,6 +1560,7 @@ def _extract_beam_batch_task(task_spec: Dict[str, Any]) -> Dict[str, Any]:
     pol = str(cfg.get("pol", "I"))
     chunk_rows = int(cfg.get("chunk_rows", 100000))
     min_uv_distance_m = float(cfg.get("min_uv_distance_m", 0.0) or 0.0)
+    time_range = cfg.get("time_range")
 
     results: List[Dict[str, Any]] = []
     pending_cands: List[Dict[str, Any]] = []
@@ -1409,6 +1645,7 @@ def _extract_beam_batch_task(task_spec: Dict[str, Any]) -> Dict[str, Any]:
                 datacolumn=datacolumn,
                 min_uv_distance_m=min_uv_distance_m,
                 n_threads=n_threads,
+                time_range=time_range,
                 verbose=bool(cfg.get("verbose", False)),
             )
         except Exception as exc:
@@ -1481,6 +1718,528 @@ def _extract_beam_batch_task(task_spec: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# =============================================================================
+# Standalone Single-Source & Catalogue API
+# =============================================================================
+
+def _read_catalogue_table(catalogue: Union[str, Path, Any]) -> Any:
+    """Load a catalogue from a file path or return an existing Astropy Table."""
+    from astropy.table import Table
+
+    if isinstance(catalogue, Table):
+        return catalogue
+    cat_path = Path(catalogue).resolve()
+    if not cat_path.is_file():
+        raise FileNotFoundError(f"Catalogue file not found: {cat_path}")
+    suffix = cat_path.suffix.lower()
+    if suffix in (".vot", ".xml"):
+        return Table.read(cat_path, format="votable")
+    if suffix == ".ecsv":
+        return Table.read(cat_path, format="ascii.ecsv")
+    if suffix in (".fits", ".fit"):
+        return Table.read(cat_path, format="fits")
+    if suffix == ".tsv":
+        return Table.read(cat_path, format="ascii.tab")
+    return Table.read(cat_path, format="ascii.csv")
+
+
+def load_targets_from_catalogue(
+    catalogue: Union[str, Path, Any],
+    *,
+    ra_col: Optional[str] = None,
+    dec_col: Optional[str] = None,
+    id_col: Optional[str] = None,
+    beam_col: Optional[str] = None,
+    dm_col: Optional[str] = None,
+    snr_col: Optional[str] = None,
+    min_snr: Optional[float] = None,
+    min_dm: Optional[float] = None,
+    max_cands: Optional[int] = None,
+    source_id: Optional[str] = None,
+    beam: Optional[str] = None,
+    default_method: str = "",
+) -> List[Dict[str, Any]]:
+    """Load and normalise target entries from a VOTable, CSV/ECSV/FITS file, Astropy Table, or list of dicts.
+
+    Accepts decimal-degree or sexagesimal sky coordinates and supports common column name
+    conventions across FastDUCC transient, periodicity, and standalone user catalogues.
+    """
+    if isinstance(catalogue, (list, tuple)):
+        norm_targets: List[Dict[str, Any]] = []
+        beam_filter = normalise_beam_name(beam) if beam else None
+        for idx, item in enumerate(catalogue):
+            if not isinstance(item, dict):
+                raise TypeError(f"Catalogue sequence entries must be dicts, got {type(item).__name__}")
+            sc = _target_to_skycoord(item)
+            raw_id = str(item.get("id") or item.get("srcname") or item.get("name") or _coord_to_srcname(sc)).strip()
+            srcname = _safe_cand_name(raw_id)
+            sid = str(item.get("source_id", raw_id)).strip()
+            if source_id and sid != str(source_id) and raw_id != str(source_id) and srcname != str(source_id):
+                continue
+            snr_val = float(item["snr"]) if item.get("snr") is not None else float("nan")
+            if min_snr is not None and math.isfinite(snr_val) and snr_val < float(min_snr):
+                continue
+            dm_val = float(item.get("dm", 0.0) or 0.0)
+            if min_dm is not None and dm_val < float(min_dm):
+                continue
+            b_raw = item.get("beam_name") or item.get("beam")
+            b_norm = normalise_beam_name(str(b_raw)) if b_raw is not None else None
+            if beam_filter and b_norm != beam_filter:
+                continue
+            entry = dict(item)
+            entry.update({
+                "id": srcname,
+                "source_id": sid,
+                "srcname": srcname,
+                "ra_deg": float(sc.ra.deg) % 360.0,
+                "dec_deg": float(sc.dec.deg),
+                "snr": snr_val,
+                "dm": dm_val,
+                "beam_name": b_norm or "beam00",
+                "has_beam": b_norm is not None,
+            })
+            norm_targets.append(entry)
+        if any(math.isfinite(r["snr"]) for r in norm_targets):
+            norm_targets.sort(key=lambda r: r["snr"] if math.isfinite(r["snr"]) else -1e9, reverse=True)
+        if max_cands is not None and len(norm_targets) > int(max_cands):
+            norm_targets = norm_targets[: int(max_cands)]
+        return norm_targets
+
+    tbl = _read_catalogue_table(catalogue)
+    if len(tbl) == 0:
+        return []
+
+    def _resolve_col(explicit: Optional[str], *candidates: str) -> Optional[str]:
+        if explicit is not None:
+            if explicit not in tbl.colnames:
+                raise ValueError(f"Requested column '{explicit}' not found in catalogue (available: {tbl.colnames})")
+            return explicit
+        return next((c for c in candidates if c in tbl.colnames), None)
+
+    col_ra = _resolve_col(ra_col, "ra_deg", "RA_deg", "ra", "RA", "raj2000", "RAJ2000", "ra_hms", "RA_hms")
+    col_dec = _resolve_col(dec_col, "dec_deg", "DEC_deg", "dec", "DEC", "dej2000", "DEJ2000", "dec_dms", "DEC_dms")
+    if not (col_ra and col_dec):
+        raise ValueError(
+            f"Catalogue missing RA/Dec columns (available: {tbl.colnames}). "
+            "Provide ra_deg/dec_deg (or ra/dec) or specify ra_col and dec_col."
+        )
+
+    col_sid = _resolve_col(None, "source_id", "id", "ID", "srcname", "source_name", "name")
+    col_name = _resolve_col(id_col, "srcname", "source_name", "name", "Name", "cand_id", "source_id", "id", "ID")
+    col_snr = _resolve_col(snr_col, "max_snr", "snr", "SNR", "peak_snr")
+    col_beam = _resolve_col(beam_col, "max_snr_beam", "beam", "beam_name", "beams_all", "primary_beam")
+    col_dm = _resolve_col(dm_col, "best_dm", "dm", "DM", "dm_all")
+    col_time = _resolve_col(None, "max_snr_time_center", "time_center")
+    col_width = _resolve_col(None, "max_snr_width", "width_samples")
+    col_scan = _resolve_col(None, "max_snr_scan_id", "scan_id")
+    col_method = _resolve_col(None, "method")
+
+    beam_filter = normalise_beam_name(beam) if beam else None
+    selected_rows: List[Dict[str, Any]] = []
+    for idx, row in enumerate(tbl):
+        sc = parse_skycoord(row[col_ra], row[col_dec])
+        ra_deg = float(sc.ra.deg) % 360.0
+        dec_deg = float(sc.dec.deg)
+
+        raw_name = str(row[col_name]).strip() if col_name else _coord_to_srcname(sc)
+        if not raw_name or raw_name in ("--", "None", "nan"):
+            raw_name = f"src_{idx:04d}"
+        srcname = _safe_cand_name(raw_name)
+        sid = str(row[col_sid]).strip() if col_sid else raw_name
+
+        if source_id and sid != str(source_id) and raw_name != str(source_id) and srcname != str(source_id):
+            continue
+
+        snr_val = float("nan")
+        if col_snr:
+            try:
+                snr_val = float(str(row[col_snr]).split(",")[0])
+            except (TypeError, ValueError):
+                snr_val = float("nan")
+        if min_snr is not None and math.isfinite(snr_val) and snr_val < float(min_snr):
+            continue
+
+        dm_val = 0.0
+        if col_dm:
+            try:
+                dm_val = float(str(row[col_dm]).split(",")[0])
+            except (TypeError, ValueError):
+                dm_val = 0.0
+        if min_dm is not None and dm_val < float(min_dm):
+            continue
+
+        has_beam = col_beam is not None
+        beam_name = normalise_beam_name(str(row[col_beam])) if has_beam else "beam00"
+        if beam_filter and beam_name != beam_filter:
+            continue
+
+        max_time = None
+        if col_time:
+            try:
+                t_v = float(row[col_time])
+                if math.isfinite(t_v):
+                    max_time = t_v
+            except (TypeError, ValueError):
+                max_time = None
+
+        max_width = None
+        if col_width:
+            try:
+                max_width = int(float(row[col_width]))
+            except (TypeError, ValueError):
+                max_width = None
+
+        max_scan = str(row[col_scan]).strip().split(",")[0].split()[0] if col_scan else ""
+        cand_method = str(row[col_method]).strip() if col_method else default_method
+
+        selected_rows.append({
+            "id": srcname,
+            "source_id": sid,
+            "srcname": srcname,
+            "ra_deg": ra_deg,
+            "dec_deg": dec_deg,
+            "snr": snr_val,
+            "dm": dm_val,
+            "beam_name": beam_name,
+            "has_beam": has_beam,
+            "max_snr_time_center": max_time,
+            "max_snr_width": max_width,
+            "max_snr_scan_id": max_scan,
+            "method": cand_method,
+        })
+
+    if any(math.isfinite(r["snr"]) for r in selected_rows):
+        selected_rows.sort(
+            key=lambda r: r["snr"] if math.isfinite(r["snr"]) else -1e9,
+            reverse=True,
+        )
+    if max_cands is not None and len(selected_rows) > int(max_cands):
+        selected_rows = selected_rows[: int(max_cands)]
+    return selected_rows
+
+
+def _apply_optional_postprocessing(
+    spec: Dict[str, Any],
+    *,
+    dm: float = 0.0,
+    rfi_mad_thresh: Optional[float] = None,
+    dedisperse: bool = False,
+) -> Dict[str, Any]:
+    """Optionally apply frequency-axis MAD RFI flagging and incoherent dedispersion."""
+    out = dict(spec)
+    data = np.asarray(out["data"], dtype=np.float32)
+
+    if rfi_mad_thresh is not None and float(rfi_mad_thresh) > 0.0:
+        data, chan_mask = flag_dynspec_rfi_mad(data, rfi_mad_thresh=float(rfi_mad_thresh))
+        out["chan_mask"] = chan_mask
+        out["rfi_mad_thresh"] = float(rfi_mad_thresh)
+
+    if dedisperse and dm is not None and math.isfinite(float(dm)) and abs(float(dm)) > 0.0:
+        times = np.asarray(out.get("time_raw", out["time"]), dtype=np.float64)
+        tsamp_s = float(np.median(np.diff(times))) if times.size > 1 else 0.0
+        if tsamp_s <= 0.0:
+            raise ValueError("Cannot dedisperse dynamic spectrum with fewer than 2 timestamps or non-positive dt.")
+        data = dedisperse_dynamic_spectrum(data, out["freq"], tsamp_s, float(dm))
+        out["dedispersed"] = True
+        out["dm"] = float(dm)
+    else:
+        out["dedispersed"] = False
+        out["dm"] = float(dm or 0.0)
+
+    out["data"] = data
+    return out
+
+
+def extract_dynamic_spectrum(
+    ms_path: Union[str, Path],
+    ra: Union[float, int, str, SkyCoord],
+    dec: Optional[Union[float, int, str]] = None,
+    *,
+    cand_id: Optional[str] = None,
+    dm: float = 0.0,
+    pol: str = "I",
+    datacolumn: str = "DATA",
+    chunk_rows: int = 100000,
+    min_uv_distance_m: float = DEFAULT_MIN_UV_DISTANCE_M,
+    n_threads: Optional[int] = None,
+    time_range: Optional[Tuple[float, float]] = None,
+    t_center: Optional[float] = None,
+    t_window_s: Optional[float] = None,
+    rfi_mad_thresh: Optional[float] = None,
+    dedisperse: bool = False,
+    out_path: Optional[Union[str, Path]] = None,
+    attrs: Optional[Dict[str, Any]] = None,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Extract a phased dynamic spectrum for a single sky position from a Measurement Set.
+
+    Parameters
+    ----------
+    ms_path : str or Path
+        Path to the Measurement Set.
+    ra : float, int, str, or SkyCoord
+        Right Ascension (degrees or sexagesimal), combined coordinate string, or ``SkyCoord``.
+    dec : float, int, or str, optional
+        Declination (degrees or sexagesimal). Omit when ``ra`` is a ``SkyCoord`` or combined string.
+    cand_id : str, optional
+        Source identifier. Defaults to an IAU-style coordinate label (``JHHMMSS.s±DDMMSS.s``).
+    dm : float, default 0.0
+        Dispersion measure in pc cm^-3 (recorded in HDF5 metadata; applied if ``dedisperse=True``).
+    pol : str, default "I"
+        Polarisation to extract (``"I"``, ``"XX"``, ``"YY"``, ``"RR"``, ``"LL"``).
+    datacolumn : str, default "DATA"
+        Measurement Set visibility column name or alias.
+    chunk_rows : int, default 100000
+        Number of MS rows per streaming chunk.
+    min_uv_distance_m : float, default DEFAULT_MIN_UV_DISTANCE_M
+        Minimum baseline UV distance in metres (set ``0.0`` to disable).
+    n_threads : int, optional
+        Parallel worker slices for accumulation.
+    time_range : tuple of (float, float), optional
+        Optional inclusive ``(t_start, t_end)`` in MJD (< 1e6) or CASA seconds (>= 1e6).
+    t_center : float, optional
+        Optional centre timestamp in MJD (< 1e6) or CASA seconds (>= 1e6); requires ``t_window_s``.
+    t_window_s : float, optional
+        Full duration in seconds around ``t_center``.
+    rfi_mad_thresh : float, optional
+        If positive, apply frequency-axis MAD variance RFI flagging via :func:`flag_dynspec_rfi_mad`.
+    dedisperse : bool, default False
+        If True and ``dm != 0``, incoherently dedisperse the extracted dynamic spectrum.
+    out_path : str or Path, optional
+        Output ``.ds`` file path or directory. When provided, writes the HDF5 dynamic spectrum.
+    attrs : dict, optional
+        Additional HDF5 root attributes when writing ``out_path``.
+    verbose : bool, default True
+        Enable progress logging.
+
+    Returns
+    -------
+    dict
+        Dynamic spectrum dictionary (same schema as :func:`extract_phased_dynamic_spectra_from_ms`,
+        with ``'path'`` populated if ``out_path`` is written).
+    """
+    sc = parse_skycoord(ra, dec)
+    cid = _safe_cand_name(cand_id) if cand_id else _coord_to_srcname(sc)
+    eff_time_range = _normalise_time_range(
+        time_range=time_range,
+        t_center=t_center,
+        t_window_s=t_window_s,
+    )
+
+    targets = [{"id": cid, "ra_deg": float(sc.ra.deg) % 360.0, "dec_deg": float(sc.dec.deg)}]
+    specs = extract_phased_dynamic_spectra_from_ms(
+        ms_path=ms_path,
+        targets=targets,
+        chunk_rows=chunk_rows,
+        pol=pol,
+        verbose=verbose,
+        n_threads=n_threads,
+        datacolumn=datacolumn,
+        min_uv_distance_m=min_uv_distance_m,
+        time_range=eff_time_range,
+    )
+    spec = _apply_optional_postprocessing(
+        specs[cid],
+        dm=float(dm or 0.0),
+        rfi_mad_thresh=rfi_mad_thresh,
+        dedisperse=dedisperse,
+    )
+
+    if out_path is not None:
+        out_p = Path(out_path)
+        if out_p.is_dir() or str(out_path).endswith(os.sep) or str(out_path).endswith("/"):
+            out_p.mkdir(parents=True, exist_ok=True)
+            out_file = out_p / f"{cid}.ds"
+        else:
+            out_file = out_p
+        extra_attrs: Dict[str, Any] = {"dm": float(dm or 0.0), "dedispersed": bool(spec["dedispersed"])}
+        if rfi_mad_thresh is not None and float(rfi_mad_thresh) > 0.0:
+            extra_attrs["rfi_mad_thresh"] = float(rfi_mad_thresh)
+        if attrs:
+            extra_attrs.update(attrs)
+        saved = write_dynamic_spectrum_hdf5(
+            spec_data=spec,
+            out_path=out_file,
+            datacolumn=datacolumn,
+            attrs=extra_attrs,
+        )
+        spec["path"] = saved
+        if verbose:
+            logger.info("Saved dynamic spectrum for %s to %s", cid, saved)
+
+    return spec
+
+
+def extract_catalogue_from_ms(
+    ms_path: Union[str, Path],
+    catalogue: Union[str, Path, Any],
+    *,
+    out_dir: Optional[Union[str, Path]] = None,
+    ra_col: Optional[str] = None,
+    dec_col: Optional[str] = None,
+    id_col: Optional[str] = None,
+    beam_col: Optional[str] = None,
+    dm_col: Optional[str] = None,
+    snr_col: Optional[str] = None,
+    min_snr: Optional[float] = None,
+    min_dm: Optional[float] = None,
+    max_cands: Optional[int] = None,
+    source_id: Optional[str] = None,
+    beam: Optional[str] = None,
+    max_batch_cands: int = 10,
+    pol: str = "I",
+    datacolumn: str = "DATA",
+    chunk_rows: int = 100000,
+    min_uv_distance_m: float = DEFAULT_MIN_UV_DISTANCE_M,
+    n_threads: Optional[int] = None,
+    time_range: Optional[Tuple[float, float]] = None,
+    t_center: Optional[float] = None,
+    t_window_s: Optional[float] = None,
+    rfi_mad_thresh: Optional[float] = None,
+    dedisperse: bool = False,
+    overwrite: bool = False,
+    dry_run: bool = False,
+    verbose: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """Extract phased dynamic spectra for a catalogue of sources from a single Measurement Set.
+
+    Streams the Measurement Set in batches of ``max_batch_cands`` unique sky positions per pass.
+    When ``out_dir`` is provided, writes ``<out_dir>/<srcname>.ds`` for each target (skipping
+    existing non-empty files unless ``overwrite=True``).
+    """
+    ms_file = Path(ms_path).resolve()
+    if not ms_file.is_dir():
+        raise FileNotFoundError(f"Measurement Set not found: {ms_file}")
+
+    eff_time_range = _normalise_time_range(
+        time_range=time_range,
+        t_center=t_center,
+        t_window_s=t_window_s,
+    )
+
+    rows = load_targets_from_catalogue(
+        catalogue,
+        ra_col=ra_col,
+        dec_col=dec_col,
+        id_col=id_col,
+        beam_col=beam_col,
+        dm_col=dm_col,
+        snr_col=snr_col,
+        min_snr=min_snr,
+        min_dm=min_dm,
+        max_cands=max_cands,
+        source_id=source_id,
+        beam=beam,
+    )
+    if not rows:
+        logger.info("No targets remain after catalogue filtering; nothing to extract.")
+        return {}
+
+    target_out_dir = Path(out_dir).resolve() if out_dir is not None else None
+    if target_out_dir is not None and not dry_run:
+        target_out_dir.mkdir(parents=True, exist_ok=True)
+
+    results: Dict[str, Dict[str, Any]] = {}
+    pending_rows: List[Dict[str, Any]] = []
+    for row in rows:
+        cid = row["srcname"]
+        if target_out_dir is not None:
+            out_file = target_out_dir / f"{cid}.ds"
+            if (not overwrite) and out_file.is_file() and out_file.stat().st_size > 0:
+                results[cid] = {
+                    "cand_id": cid,
+                    "ra_deg": row["ra_deg"],
+                    "dec_deg": row["dec_deg"],
+                    "dm": row["dm"],
+                    "path": out_file,
+                    "status": "EXISTS",
+                }
+                if verbose:
+                    logger.info("[EXISTS] %s -> %s", cid, out_file)
+                continue
+        if dry_run:
+            results[cid] = {
+                "cand_id": cid,
+                "ra_deg": row["ra_deg"],
+                "dec_deg": row["dec_deg"],
+                "dm": row["dm"],
+                "path": (target_out_dir / f"{cid}.ds") if target_out_dir is not None else None,
+                "status": "DRY_RUN",
+            }
+            if verbose:
+                logger.info("[DRY_RUN] %s (ra=%.5f, dec=%.5f) from %s", cid, row["ra_deg"], row["dec_deg"], ms_file.name)
+            continue
+        pending_rows.append(row)
+
+    if not pending_rows:
+        return results
+
+    batch_size = max(1, int(max_batch_cands))
+    for b_start in range(0, len(pending_rows), batch_size):
+        batch = pending_rows[b_start : b_start + batch_size]
+        coord_map: Dict[Tuple[float, float], str] = {}
+        unique_targets: List[Dict[str, Any]] = []
+        row_to_tid: List[Tuple[Dict[str, Any], str]] = []
+        for row in batch:
+            coord_key = (round(row["ra_deg"], 5), round(row["dec_deg"], 5))
+            if coord_key in coord_map:
+                t_id = coord_map[coord_key]
+            else:
+                t_id = f"t{len(unique_targets)}_{row['srcname']}"
+                coord_map[coord_key] = t_id
+                unique_targets.append({
+                    "id": t_id,
+                    "ra_deg": row["ra_deg"],
+                    "dec_deg": row["dec_deg"],
+                })
+            row_to_tid.append((row, t_id))
+
+        extracted = extract_phased_dynamic_spectra_from_ms(
+            ms_path=ms_file,
+            targets=unique_targets,
+            chunk_rows=chunk_rows,
+            pol=pol,
+            verbose=verbose,
+            n_threads=n_threads,
+            datacolumn=datacolumn,
+            min_uv_distance_m=min_uv_distance_m,
+            time_range=eff_time_range,
+        )
+
+        for row, t_id in row_to_tid:
+            cid = row["srcname"]
+            spec = _apply_optional_postprocessing(
+                extracted[t_id],
+                dm=float(row.get("dm", 0.0) or 0.0),
+                rfi_mad_thresh=rfi_mad_thresh,
+                dedisperse=dedisperse,
+            )
+            spec["cand_id"] = cid
+            spec["status"] = "OK"
+
+            if target_out_dir is not None:
+                out_file = target_out_dir / f"{cid}.ds"
+                extra_attrs: Dict[str, Any] = {
+                    "dm": float(row.get("dm", 0.0) or 0.0),
+                    "dedispersed": bool(spec["dedispersed"]),
+                }
+                if rfi_mad_thresh is not None and float(rfi_mad_thresh) > 0.0:
+                    extra_attrs["rfi_mad_thresh"] = float(rfi_mad_thresh)
+                saved = write_dynamic_spectrum_hdf5(
+                    spec_data=spec,
+                    out_path=out_file,
+                    datacolumn=datacolumn,
+                    attrs=extra_attrs,
+                )
+                spec["path"] = saved
+                if verbose:
+                    logger.info("[OK] %s -> %s", cid, saved)
+
+            results[cid] = spec
+
+    return results
+
+
 def batch_extract_catalogue(
     *,
     catalogue_path: Optional[Union[str, Path]] = None,
@@ -1492,15 +2251,25 @@ def batch_extract_catalogue(
     combined_dir: str = "native_combined",
     ms_glob_template: str = "**/cracoData*%s*uvsub.ms",
     out_dir: Optional[Union[str, Path]] = None,
+    ra_col: Optional[str] = None,
+    dec_col: Optional[str] = None,
+    id_col: Optional[str] = None,
+    beam_col: Optional[str] = None,
+    dm_col: Optional[str] = None,
+    snr_col: Optional[str] = None,
     min_snr: Optional[float] = None,
     min_dm: Optional[float] = None,
     max_cands: Optional[int] = None,
     source_id: Optional[str] = None,
+    beam: Optional[str] = None,
     max_batch_cands_per_beam: int = 10,
     chunk_rows: int = 100000,
     pol: str = "I",
     datacolumn: str = "DATA",
     min_uv_distance_m: float = DEFAULT_MIN_UV_DISTANCE_M,
+    time_range: Optional[Tuple[float, float]] = None,
+    t_center: Optional[float] = None,
+    t_window_s: Optional[float] = None,
     overwrite: bool = False,
     dry_run: bool = False,
     update_summary_plots: bool = True,
@@ -1526,13 +2295,17 @@ def batch_extract_catalogue(
     fastducc's in-memory visibility streaming engine, with unified serial / Dask-local /
     Dask-SLURM execution matching ``lotrun_periodicity``.
     """
-    from astropy.table import Table
-
     mode = str(parallel_mode or "serial").strip().lower()
     if mode not in ("serial", "dask-local", "dask-slurm"):
         raise ValueError(
             f"Unsupported parallel_mode '{parallel_mode}'. Expected 'serial', 'dask-local', or 'dask-slurm'."
         )
+
+    eff_time_range = _normalise_time_range(
+        time_range=time_range,
+        t_center=t_center,
+        t_window_s=t_window_s,
+    )
 
     if catalogue_path is not None:
         cat_path = Path(catalogue_path).resolve()
@@ -1559,103 +2332,24 @@ def batch_extract_catalogue(
     target_out_dir.mkdir(parents=True, exist_ok=True)
 
     logger.info("Reading candidate catalogue: %s", cat_path)
-    if cat_path.suffix.lower() in (".vot", ".xml"):
-        tbl = Table.read(cat_path, format="votable")
-    else:
-        tbl = Table.read(cat_path, format="ascii.csv")
-
-    if len(tbl) == 0:
-        logger.info("Catalogue is empty; nothing to extract.")
-        return {"completed": 0, "ok": 0, "exists": 0, "skipped": 0, "failed": 0, "results": []}
-
-    def _get_col(*names: str) -> Optional[str]:
-        return next((n for n in names if n in tbl.colnames), None)
-
-    col_sid = _get_col("source_id", "srcname", "source_name", "name")
-    col_name = _get_col("srcname", "source_name", "name", "source_id")
-    col_ra = _get_col("ra_deg")
-    col_dec = _get_col("dec_deg")
-    col_snr = _get_col("max_snr", "snr", "SNR", "peak_snr")
-    col_beam = _get_col("max_snr_beam", "beam", "beams_all", "primary_beam")
-    col_dm = _get_col("best_dm", "dm", "DM", "dm_all")
-    col_time = _get_col("max_snr_time_center", "time_center")
-    col_width = _get_col("max_snr_width", "width_samples")
-    col_scan = _get_col("max_snr_scan_id", "scan_id")
-    col_method = _get_col("method")
-
-    if not (col_ra and col_dec and col_name):
-        raise ValueError(f"Catalogue {cat_path} missing required columns (need srcname/name, ra_deg, dec_deg)")
-
-    selected_rows: List[Dict[str, Any]] = []
-    for row in tbl:
-        sid = str(row[col_sid]).strip() if col_sid else str(row[col_name]).strip()
-        if source_id and sid != str(source_id) and str(row[col_name]).strip() != str(source_id):
-            continue
-
-        snr_val = float("nan")
-        if col_snr:
-            try:
-                snr_val = float(str(row[col_snr]).split(",")[0])
-            except (TypeError, ValueError):
-                snr_val = float("nan")
-        if min_snr is not None and math.isfinite(snr_val) and snr_val < float(min_snr):
-            continue
-
-        dm_val = 0.0
-        if col_dm:
-            try:
-                dm_val = float(str(row[col_dm]).split(",")[0])
-            except (TypeError, ValueError):
-                dm_val = 0.0
-        if min_dm is not None and dm_val < float(min_dm):
-            continue
-
-        ra_deg = float(row[col_ra]) % 360.0
-        dec_deg = float(row[col_dec])
-        srcname = _safe_cand_name(str(row[col_name]))
-        beam_name = normalise_beam_name(str(row[col_beam]) if col_beam else "")
-
-        max_time = None
-        if col_time:
-            try:
-                t_v = float(row[col_time])
-                if math.isfinite(t_v):
-                    max_time = t_v
-            except (TypeError, ValueError):
-                pass
-
-        max_width = None
-        if col_width:
-            try:
-                max_width = int(float(row[col_width]))
-            except (TypeError, ValueError):
-                pass
-
-        max_scan = str(row[col_scan]).strip().split(",")[0].split()[0] if col_scan else ""
-        cand_method = str(row[col_method]).strip() if col_method else kind
-
-        selected_rows.append({
-            "source_id": sid,
-            "srcname": srcname,
-            "ra_deg": ra_deg,
-            "dec_deg": dec_deg,
-            "snr": snr_val,
-            "dm": dm_val,
-            "beam_name": beam_name,
-            "field": fieldname,
-            "sbid": sbid_lbl,
-            "max_snr_time_center": max_time,
-            "max_snr_width": max_width,
-            "max_snr_scan_id": max_scan,
-            "method": cand_method,
-        })
-
-    selected_rows.sort(
-        key=lambda r: r["snr"] if math.isfinite(r["snr"]) else -1e9,
-        reverse=True,
+    selected_rows = load_targets_from_catalogue(
+        cat_path,
+        ra_col=ra_col,
+        dec_col=dec_col,
+        id_col=id_col,
+        beam_col=beam_col,
+        dm_col=dm_col,
+        snr_col=snr_col,
+        min_snr=min_snr,
+        min_dm=min_dm,
+        max_cands=max_cands,
+        source_id=source_id,
+        beam=beam,
+        default_method=kind,
     )
-    if max_cands is not None and len(selected_rows) > int(max_cands):
-        selected_rows = selected_rows[: int(max_cands)]
+    for row in selected_rows:
+        row["field"] = fieldname
+        row["sbid"] = sbid_lbl
 
     if not selected_rows:
         logger.info("No candidates remain after filtering; nothing to extract.")
@@ -1674,6 +2368,7 @@ def batch_extract_catalogue(
         "pol": pol,
         "chunk_rows": int(chunk_rows),
         "min_uv_distance_m": float(min_uv_distance_m or 0.0),
+        "time_range": eff_time_range,
         "verbose": verbose,
     }
 
@@ -1858,3 +2553,320 @@ def batch_extract_catalogue(
         summary["failed"],
     )
     return summary
+
+
+# =============================================================================
+# Standalone CLI Entry Point
+# =============================================================================
+
+def build_cli(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    prog: str = "fastducc-dynspec",
+) -> argparse.Namespace:
+    """Build and parse CLI arguments for standalone dynamic spectrum extraction."""
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description=(
+            "Extract phased, baseline-averaged dynamic spectra from Measurement Set(s) to HDF5 (.ds) "
+            "for a single source, a catalogue on a single MS, or a multi-beam observation catalogue."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Single source (decimal degrees or sexagesimal) from one Measurement Set:
+  fastducc-dynspec --ms beam13.uvsub.ms --ra 270.439323 --dec -29.347798 --cand-id J180145.4-292052.1 --dm 115.45 -o J1801.ds
+  fastducc-dynspec --ms beam13.uvsub.ms --coord "18:01:45.4 -29:20:52.1" --t-center 5278348912.85 --t-window 60 -o J1801_win.ds
+
+  # Catalogue of sources from a single Measurement Set:
+  fastducc-dynspec --ms beam13.uvsub.ms --catalogue sources.csv --beam beam13 -o ./dynspecs/
+
+  # Multi-beam observation catalogue (serial or Dask):
+  fastducc-dynspec --sbid SB82418 --data-root /fred/oz451/azic/data --kind boxcar --sbid-subdir native_combined --parallel-mode serial
+""",
+    )
+
+    # Single-MS / single-source options
+    p.add_argument("--ms", "--msname", dest="ms", default=None,
+                   help="Path to a single Measurement Set (single-source or single-MS catalogue mode)")
+    p.add_argument("--out", "-o", "--outdir", dest="out", default=None,
+                   help="Output .ds file path (single-source mode) or output directory")
+    p.add_argument("--ra", default=None,
+                   help="Right Ascension in degrees or sexagesimal (e.g. 270.4393 or 18:01:45.4)")
+    p.add_argument("--dec", default=None,
+                   help="Declination in degrees or sexagesimal (e.g. -29.3478 or -29:20:52.1)")
+    p.add_argument("--coord", default=None,
+                   help="Combined sky coordinate string '<ra> <dec>' (degrees or sexagesimal)")
+    p.add_argument("--cand-id", "--name", dest="cand_id", default=None,
+                   help="Source identifier (single-source mode; defaults to IAU-style coordinate label)")
+    p.add_argument("--dm", type=float, default=0.0,
+                   help="Dispersion measure in pc cm^-3 (default: 0.0)")
+
+    # Catalogue / observation batch orchestration options
+    p.add_argument("--catalogue", "--catalog", dest="catalogue", default=None,
+                   help="Path to source/candidate catalogue (CSV, VOTable, ECSV, FITS, or TSV)")
+    p.add_argument("--ra-col", default=None, help="Override catalogue RA column name")
+    p.add_argument("--dec-col", default=None, help="Override catalogue Dec column name")
+    p.add_argument("--id-col", default=None, help="Override catalogue source name/ID column name")
+    p.add_argument("--beam-col", default=None, help="Override catalogue beam column name")
+    p.add_argument("--dm-col", default=None, help="Override catalogue DM column name")
+    p.add_argument("--snr-col", default=None, help="Override catalogue S/N column name")
+    p.add_argument("--beam", default=None, help="Filter catalogue entries to a specific beam (e.g. beam13)")
+    p.add_argument("--sbid", default=None, help="SBID for multi-beam observation batch extraction (e.g. SB82418)")
+    p.add_argument("--data-root", default=None, help="Root directory holding SBIDs")
+    p.add_argument("--kind", default="boxcar", help="Candidate family for catalogue auto-discovery (default: boxcar)")
+    p.add_argument("--sbid-subdir", default=None, help="Optional subdirectory under <SBID> containing candidates/")
+    p.add_argument("--ms-dir", default=None, help="Directory containing per-beam Measurement Sets")
+    p.add_argument("--combined-dir", default="native_combined", help="Subdirectory under <SBID> for combined MS files")
+    p.add_argument("--ms-glob-template", default="**/cracoData*%s*uvsub.ms", help="Glob template for beam MS discovery")
+    p.add_argument("--min-snr", type=float, default=None, help="Minimum candidate S/N threshold")
+    p.add_argument("--min-dm", type=float, default=None, help="Minimum candidate DM threshold (pc cm^-3)")
+    p.add_argument("--max-cands", type=int, default=None, help="Maximum number of top candidates (by S/N) to extract")
+    p.add_argument("--source-id", default=None, help="Restrict extraction to a single source_id or srcname")
+    p.add_argument("--max-batch-cands-per-beam", "--max-cands-per-pass", dest="max_batch_cands_per_beam",
+                   type=int, default=10,
+                   help="Maximum targets batched per MS streaming pass (default: 10)")
+
+    # Extraction, time-windowing, and post-processing options
+    p.add_argument("--pol", default="I", help="Polarisation to extract ('I', 'XX', 'YY', 'RR', 'LL'; default: I)")
+    p.add_argument("--datacolumn", default="DATA", help="MS visibility column (DATA, CORRECTED_DATA, MODEL_DATA)")
+    p.add_argument("--chunk-rows", type=int, default=100000, help="Chunk size for MS streaming (default: 100000)")
+    p.add_argument("--n-threads", type=int, default=None, help="Parallel worker slices for accumulation")
+    p.add_argument("--min-uv-distance-m", "--minuvdist", dest="min_uv_distance_m",
+                   type=float, default=DEFAULT_MIN_UV_DISTANCE_M,
+                   help="Minimum baseline UV distance in metres (default: 200.0; set 0 to disable)")
+    p.add_argument("--no-uv-clip", action="store_true",
+                   help="Disable minimum baseline UV distance clipping (equivalent to --min-uv-distance-m 0.0)")
+    p.add_argument("--time-range", nargs=2, type=float, metavar=("T_START", "T_END"), default=None,
+                   help="Inclusive extraction time window in MJD (<1e6) or CASA seconds (>=1e6)")
+    p.add_argument("--t-center", type=float, default=None,
+                   help="Centre timestamp in MJD (<1e6) or CASA seconds (>=1e6); requires --t-window")
+    p.add_argument("--t-window", type=float, default=None,
+                   help="Full extraction window duration in seconds around --t-center")
+    p.add_argument("--rfi-mad-thresh", type=float, default=None,
+                   help="Frequency-axis MAD variance RFI flagging threshold (disabled by default)")
+    p.add_argument("--dedisperse", action="store_true",
+                   help="Incoherently dedisperse extracted dynamic spectra to each target's DM")
+    p.add_argument("--overwrite", action="store_true", help="Overwrite existing .ds files")
+    p.add_argument("--dry-run", action="store_true", help="Print planned extractions without reading visibilities")
+    p.add_argument("--update-summary-plots", dest="update_summary_plots", action="store_true", default=True,
+                   help="Update candidate summary plots with dynamic spectrum (default: True)")
+    p.add_argument("--no-update-summary-plots", dest="update_summary_plots", action="store_false",
+                   help="Disable updating candidate summary plots")
+
+    # Dask parallelisation (multi-beam observation catalogue mode)
+    p.add_argument("--parallel-mode", choices=["serial", "dask-local", "dask-slurm"], default="serial",
+                   help="Execution mode for multi-beam observation extraction (default: serial)")
+    p.add_argument("--dask-scheduler-address", default=None, help="Existing Dask scheduler address")
+    p.add_argument("--dask-min-workers", type=int, default=1, help="Minimum Dask workers (default: 1)")
+    p.add_argument("--dask-max-workers", type=int, default=48, help="Maximum Dask workers (default: 48)")
+    p.add_argument("--dask-local-workers", type=int, default=4, help="Workers for dask-local mode (default: 4)")
+    p.add_argument("--dask-local-mem", default="6GB", help="Memory limit per local worker (default: 6GB)")
+    p.add_argument("--dask-slurm-partition", default=None, help="Slurm partition for Dask workers")
+    p.add_argument("--dask-slurm-account", default=None, help="Slurm account for Dask workers")
+    p.add_argument("--dask-slurm-cores", type=int, default=2, help="CPUs per Slurm Dask worker (default: 2)")
+    p.add_argument("--dask-slurm-mem", default="6GB", help="Memory per Slurm Dask worker (default: 6GB)")
+    p.add_argument("--dask-slurm-walltime", default="00:30:00", help="Walltime per Slurm Dask worker (default: 00:30:00)")
+    p.add_argument("--dask-slurm-interface", default=None, help="Network interface for Slurm Dask workers")
+    p.add_argument("--dask-slurm-log-dir", default=None, help="Log directory for Slurm Dask workers")
+    p.add_argument("--dask-job-name", default=None, help="Custom Slurm job name for Dask workers")
+    p.add_argument("--dask-target-duration", default="1500s", help="Adaptive scaling target duration (default: 1500s)")
+    p.add_argument("-v", "--verbose", action="store_true", help="Enable verbose debug logging")
+    return p.parse_args(argv)
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    prog: str = "fastducc-dynspec",
+) -> int:
+    """CLI entry point for standalone and batch dynamic spectrum extraction."""
+    args = build_cli(argv, prog=prog)
+
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.DEBUG if args.verbose else logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+
+    eff_min_uv = 0.0 if args.no_uv_clip else float(args.min_uv_distance_m)
+    time_range = tuple(args.time_range) if args.time_range is not None else None
+
+    # Mode 1: Single Measurement Set + Catalogue
+    if args.ms and args.catalogue:
+        ms_path = Path(args.ms)
+        out_dir = Path(args.out) if args.out else ms_path.parent
+        res = extract_catalogue_from_ms(
+            ms_path=ms_path,
+            catalogue=args.catalogue,
+            out_dir=out_dir,
+            ra_col=args.ra_col,
+            dec_col=args.dec_col,
+            id_col=args.id_col,
+            beam_col=args.beam_col,
+            dm_col=args.dm_col,
+            snr_col=args.snr_col,
+            min_snr=args.min_snr,
+            min_dm=args.min_dm,
+            max_cands=args.max_cands,
+            source_id=args.source_id,
+            beam=args.beam,
+            max_batch_cands=args.max_batch_cands_per_beam,
+            pol=args.pol,
+            datacolumn=args.datacolumn,
+            chunk_rows=args.chunk_rows,
+            min_uv_distance_m=eff_min_uv,
+            n_threads=args.n_threads,
+            time_range=time_range,
+            t_center=args.t_center,
+            t_window_s=args.t_window,
+            rfi_mad_thresh=args.rfi_mad_thresh,
+            dedisperse=args.dedisperse,
+            overwrite=args.overwrite,
+            dry_run=args.dry_run,
+            verbose=True,
+        )
+        logger.info("Processed %d target(s) from %s -> %s", len(res), ms_path.name, out_dir)
+        return 0
+
+    # Mode 2: Multi-beam Observation / Catalogue Batch Orchestration (no single --ms)
+    if (args.catalogue or args.sbid) and not args.ms:
+        summary = batch_extract_catalogue(
+            catalogue_path=args.catalogue,
+            sbid=args.sbid,
+            data_root=args.data_root,
+            kind=args.kind,
+            sbid_subdir=args.sbid_subdir,
+            ms_dir=args.ms_dir,
+            combined_dir=args.combined_dir,
+            ms_glob_template=args.ms_glob_template,
+            out_dir=args.out,
+            ra_col=args.ra_col,
+            dec_col=args.dec_col,
+            id_col=args.id_col,
+            beam_col=args.beam_col,
+            dm_col=args.dm_col,
+            snr_col=args.snr_col,
+            min_snr=args.min_snr,
+            min_dm=args.min_dm,
+            max_cands=args.max_cands,
+            source_id=args.source_id,
+            beam=args.beam,
+            max_batch_cands_per_beam=args.max_batch_cands_per_beam,
+            chunk_rows=args.chunk_rows,
+            pol=args.pol,
+            datacolumn=args.datacolumn,
+            min_uv_distance_m=eff_min_uv,
+            time_range=time_range,
+            t_center=args.t_center,
+            t_window_s=args.t_window,
+            overwrite=args.overwrite,
+            dry_run=args.dry_run,
+            update_summary_plots=args.update_summary_plots,
+            verbose=args.verbose,
+            parallel_mode=args.parallel_mode,
+            dask_scheduler_address=args.dask_scheduler_address,
+            dask_min_workers=args.dask_min_workers,
+            dask_max_workers=args.dask_max_workers,
+            dask_local_workers=args.dask_local_workers,
+            dask_local_mem=args.dask_local_mem,
+            dask_slurm_partition=args.dask_slurm_partition,
+            dask_slurm_account=args.dask_slurm_account,
+            dask_slurm_cores=args.dask_slurm_cores,
+            dask_slurm_mem=args.dask_slurm_mem,
+            dask_slurm_walltime=args.dask_slurm_walltime,
+            dask_slurm_interface=args.dask_slurm_interface,
+            dask_slurm_log_dir=args.dask_slurm_log_dir,
+            dask_job_name=args.dask_job_name,
+            dask_target_duration=args.dask_target_duration,
+        )
+        return 0 if summary.get("failed", 0) == 0 else 1
+
+    # Mode 3: Single Measurement Set + Single Source
+    if not args.ms:
+        logger.error(
+            "Provide --ms with --ra/--dec (or --coord) for a single source, "
+            "--ms with --catalogue for a single-MS catalogue, or --catalogue / --sbid for multi-beam batch mode."
+        )
+        return 1
+
+    if args.coord is not None:
+        if args.ra is not None or args.dec is not None:
+            logger.error("Specify either --coord or --ra/--dec, not both.")
+            return 1
+        ra_arg: Any = args.coord
+        dec_arg: Any = None
+    elif args.ra is not None and args.dec is not None:
+        ra_arg = args.ra
+        dec_arg = args.dec
+    else:
+        logger.error("No target coordinates provided. Specify --ra and --dec, --coord, or --catalogue.")
+        return 1
+
+    ms_path = Path(args.ms)
+    sc = parse_skycoord(ra_arg, dec_arg)
+    cid = _safe_cand_name(args.cand_id) if args.cand_id else _coord_to_srcname(sc)
+    if args.out:
+        out_p = Path(args.out)
+        if out_p.is_dir() or str(args.out).endswith(os.sep) or str(args.out).endswith("/"):
+            out_file = out_p / f"{cid}.ds"
+        else:
+            out_file = out_p
+    else:
+        out_file = ms_path.parent / f"{cid}.ds"
+
+    if args.dry_run:
+        logger.info(
+            "[DRY_RUN] Would extract %s (ra=%.6f, dec=%.6f, dm=%.2f) from %s -> %s",
+            cid,
+            float(sc.ra.deg),
+            float(sc.dec.deg),
+            float(args.dm),
+            ms_path,
+            out_file,
+        )
+        return 0
+
+    if (not args.overwrite) and out_file.is_file() and out_file.stat().st_size > 0:
+        logger.info("[EXISTS] %s already exists (use --overwrite to regenerate).", out_file)
+        return 0
+
+    spec = extract_dynamic_spectrum(
+        ms_path=ms_path,
+        ra=sc,
+        cand_id=cid,
+        dm=args.dm,
+        pol=args.pol,
+        datacolumn=args.datacolumn,
+        chunk_rows=args.chunk_rows,
+        min_uv_distance_m=eff_min_uv,
+        n_threads=args.n_threads,
+        time_range=time_range,
+        t_center=args.t_center,
+        t_window_s=args.t_window,
+        rfi_mad_thresh=args.rfi_mad_thresh,
+        dedisperse=args.dedisperse,
+        out_path=out_file,
+        verbose=True,
+    )
+
+    if args.update_summary_plots and spec.get("path"):
+        from fastducc.candidate_tools.plotting import update_candidate_summary_with_dynspec
+
+        saved_path = Path(spec["path"])
+        for cand_dir in (saved_path.parent, saved_path.parent / "plots", saved_path.parent.parent / "plots"):
+            if not cand_dir.is_dir():
+                continue
+            for plot_file in cand_dir.glob(f"*{cid}*_summary.pdf"):
+                try:
+                    update_candidate_summary_with_dynspec(plot_file, saved_path)
+                    logger.info("Updated candidate summary plot: %s", plot_file)
+                except Exception as exc:
+                    logger.warning("Failed to update plot %s: %s", plot_file, exc)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
