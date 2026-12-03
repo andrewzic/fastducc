@@ -35,6 +35,7 @@ Datasets:
     /fullframes/<idx>   : float32 (Ny, Nx) [sparse, optional]
     /dynspecs/<idx>/    : data, time, freq, time_raw [sparse, optional]
     /snippets/<idx>/    : cube, times [sparse, optional]
+    /pdmp/<idx>/        : PDMP refinement & vetting attrs + LZF-compressed diagnostic arrays [sparse, optional]
     /maps/              : optional 2D summary maps (max_snr_map, best_freq_map, std_map)
 
 Backwards-compatible reading of ``schema_version = "1.0"`` NUFFT containers is supported transparently.
@@ -129,6 +130,59 @@ CANDIDATE_META_DTYPE = np.dtype(
 )
 
 _META_FIELD_NAMES = frozenset(CANDIDATE_META_DTYPE.names or ())
+
+PDMP_SCALAR_ATTRS: Tuple[str, ...] = (
+    # Refinement metrics
+    "best_p",
+    "err_p",
+    "best_dm",
+    "err_dm",
+    "p_ref",
+    "dm_ref",
+    "best_snr",
+    "best_pdot",
+    "w50_ms",
+    "w10_ms",
+    "duty_cycle",
+    "nbins",
+    "pdmp_rms",
+    "best_pulse_width_bins",
+    # Vetting metrics
+    "verdict",
+    "morphology_score",
+    "gini",
+    "modulation_index",
+    "n_active_subbands",
+    "dm_contrast",
+    "radon_snr_peak",
+    "vertical_coherence",
+    "freq_vertical_coherence",
+    "temporal_occupancy",
+    "is_broadband",
+    "has_dm_coherence",
+    "is_time_persistent",
+    "snr_ratio",
+    "has_snr_coherence",
+)
+
+PDMP_ARRAY_DATASETS: Dict[str, Any] = {
+    "subint_vs_phase": np.float32,
+    "subband_vs_phase": np.float32,
+    "subint_times": np.float64,
+    "sub_freqs": np.float64,
+    "sub_mask": np.bool_,
+    "best_profile": np.float32,
+    "snr_map": np.float32,
+    "dp_grid": np.float64,
+    "ddm_grid": np.float64,
+    "active_energies_sorted": np.float32,
+    "radon_butterfly": np.float32,
+    "radon_ddm_grid": np.float64,
+    "radon_profile": np.float32,
+    "hough_angles_deg": np.float64,
+    "hough_profile": np.float32,
+    "hough_freq_profile": np.float32,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -1398,6 +1452,13 @@ class CandidateRecord:
             self._cache["snippet"] = self._store._read_snippet(self._index)
         return self._cache["snippet"]
 
+    @property
+    def pdmp(self) -> Optional[Dict[str, Any]]:
+        """PDMP refinement metrics and diagnostic arrays (if stored under ``/pdmp/<idx>``)."""
+        if "pdmp" not in self._cache:
+            self._cache["pdmp"] = self._store._read_pdmp(self._index)
+        return self._cache["pdmp"]
+
     def to_dict(self, *, load_arrays: bool = True) -> Dict[str, Any]:
         """Return a candidate dict compatible with FastDUCC plotting and PDMP helpers."""
         d = dict(self._meta)
@@ -1744,6 +1805,20 @@ class CandidateStore(Mapping):
             out["snippet_times"] = np.asarray(grp["times"][:], dtype=np.float64)
         return out
 
+    def _read_pdmp(self, index: int) -> Optional[Dict[str, Any]]:
+        if "pdmp" not in self._h5:
+            return None
+        key = str(index)
+        if key not in self._h5["pdmp"]:
+            return None
+        grp = self._h5["pdmp"][key]
+        out: Dict[str, Any] = {}
+        for attr_k, attr_v in grp.attrs.items():
+            out[str(attr_k)] = _decode_h5_attr(attr_v)
+        for ds_k in grp.keys():
+            out[str(ds_k)] = np.asarray(grp[ds_k][:])
+        return out
+
     # --- Indexing & Mapping interface ---
     def _ensure_srcname_index(self) -> Dict[str, List[int]]:
         if self._srcname_index is None:
@@ -2045,6 +2120,116 @@ def is_valid_candidates_h5(path: Union[str, os.PathLike]) -> bool:
         return True
     except (OSError, KeyError, ValueError):
         return False
+
+
+# ---------------------------------------------------------------------------
+# PDMP Refinement Attachment
+# ---------------------------------------------------------------------------
+
+
+def _encode_h5_attr(val: Any) -> Any:
+    """Normalise a Python/NumPy scalar for HDF5 attribute storage."""
+    if val is None:
+        return h5py.Empty("f")
+    if isinstance(val, (bool, np.bool_)):
+        return np.bool_(val)
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        return float(val)
+    if isinstance(val, (bytes, np.bytes_)):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def _decode_h5_attr(val: Any) -> Any:
+    """Decode an HDF5 attribute back to a native Python scalar."""
+    if isinstance(val, h5py.Empty):
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, np.integer):
+        return int(val)
+    if isinstance(val, np.floating):
+        return float(val)
+    if isinstance(val, (bytes, np.bytes_)):
+        return val.decode("utf-8", errors="replace")
+    return val
+
+
+def attach_pdmp_to_candidate_h5(
+    h5_path: Union[str, os.PathLike],
+    pdmp_by_index: Mapping[int, Mapping[str, Any]],
+) -> Path:
+    """Atomically attach ``/pdmp/<idx>/`` refinement groups to a candidate HDF5 container.
+
+    Stages a copy in the same directory, writes scalar attributes and LZF-compressed
+    diagnostic datasets under ``/pdmp/<idx>/``, flushes and closes the staged file,
+    and replaces *h5_path* via :func:`os.replace`.
+
+    Parameters
+    ----------
+    h5_path : str or Path
+        Target candidate HDF5 container (must already exist).
+    pdmp_by_index : mapping of int -> mapping of str -> Any
+        Mapping from 0-based candidate ``h5_index`` to PDMP refinement/vetting dict.
+
+    Returns
+    -------
+    Path
+        Path to the updated HDF5 container.
+    """
+    dest = Path(h5_path)
+    if not dest.is_file():
+        raise FileNotFoundError(f"Target candidate HDF5 container does not exist: {dest}")
+    if not pdmp_by_index:
+        return dest
+
+    tmp_path = _make_temp_path(dest, suffix=".h5")
+    try:
+        shutil.copy2(str(dest), str(tmp_path))
+        with h5py.File(str(tmp_path), "r+") as f:
+            if "metadata" not in f:
+                raise ValueError(f"Invalid candidate HDF5 container (missing /metadata): {dest}")
+            n_cands = int(f["metadata"].shape[0])
+            pdmp_root = f.require_group("pdmp")
+
+            for raw_idx, payload in pdmp_by_index.items():
+                idx = int(raw_idx)
+                if idx < 0 or idx >= n_cands:
+                    raise IndexError(
+                        f"PDMP candidate index {idx} out of range [0, {n_cands}) for {dest}"
+                    )
+                key = str(idx)
+                if key in pdmp_root:
+                    del pdmp_root[key]
+                grp = pdmp_root.create_group(key)
+
+                # Write scalar attributes
+                for attr_name in PDMP_SCALAR_ATTRS:
+                    if attr_name in payload:
+                        grp.attrs[attr_name] = _encode_h5_attr(payload[attr_name])
+
+                # Write compressed diagnostic array datasets
+                for ds_name, target_dtype in PDMP_ARRAY_DATASETS.items():
+                    if ds_name not in payload or payload[ds_name] is None:
+                        continue
+                    arr = np.asarray(payload[ds_name], dtype=target_dtype)
+                    if arr.ndim > 0 and arr.size > 0:
+                        grp.create_dataset(ds_name, data=arr, compression="lzf")
+                    else:
+                        grp.create_dataset(ds_name, data=arr)
+
+            f.flush()
+        os.replace(str(tmp_path), str(dest))
+        return dest
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -2556,6 +2741,8 @@ __all__ = [
     "SCHEMA_VERSION",
     "VALID_METHODS",
     "CANDIDATE_META_DTYPE",
+    "PDMP_SCALAR_ATTRS",
+    "PDMP_ARRAY_DATASETS",
     "normalise_method",
     "normalise_beam",
     "build_trial_h5_path",
@@ -2571,6 +2758,7 @@ __all__ = [
     "CandidateHDF5Reader",
     "open_candidates",
     "is_valid_candidates_h5",
+    "attach_pdmp_to_candidate_h5",
     "merge_candidate_h5",
     "consolidate_candidate_h5",
     "materialize_candidate_products_from_h5",
