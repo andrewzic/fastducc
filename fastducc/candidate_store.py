@@ -2278,6 +2278,11 @@ def consolidate_candidate_h5(
         resolved_cut = max_cut if max_cut > 0 else (50 if resolved_method in ("boxcar", "variance") else 32)
         writer_freqs = common_freqs if (uniform_freqs and common_freqs is not None) else None
 
+        existing_dest_store: Optional[CandidateStore] = None
+        dest_p = Path(dest_path)
+        if dest_p.is_file() and is_valid_candidates_h5(dest_p):
+            existing_dest_store = _get_store(dest_p)
+
         matched_pairs: List[Tuple[int, int]] = []
 
         with CandidateHDF5Writer(
@@ -2368,7 +2373,45 @@ def consolidate_candidate_h5(
                     provenance["srcname"] = srcname
 
                 c_meta, c_arr = _record_to_writer_payload(rec, extra_meta=provenance)
+
+                # When re-consolidating into an existing container, preserve prior /dynspecs/ and /pdmp/
+                prev_idx: Optional[int] = None
+                if existing_dest_store is not None and existing_dest_store.n_candidates > 0:
+                    if existing_dest_store is found_store:
+                        prev_idx = found_idx
+                    else:
+                        prev_idx = existing_dest_store.find_candidate_index(
+                            srcname=srcname or None,
+                            beam=beam_str or None,
+                            dm=dm_val if np.isfinite(dm_val) else None,
+                            period_s=period_val if (np.isfinite(period_val) and period_val > 0) else None,
+                            time_center=t_center if np.isfinite(t_center) else None,
+                            width_samples=w_val if w_val > 0 else None,
+                            x=x_val if x_val >= 0 else None,
+                            y=y_val if y_val >= 0 else None,
+                        )
+                    if prev_idx is not None and "dynspec" not in c_arr:
+                        prev_ds = existing_dest_store._read_dynspec(prev_idx)
+                        if prev_ds is not None:
+                            c_arr["dynspec"] = prev_ds
+
                 new_idx = writer.append_batch([c_meta], [c_arr])[0]
+
+                # Preserve any /pdmp/<idx>/ group from the source store or previous consolidated container
+                pdmp_src_grp: Optional[h5py.Group] = None
+                if "pdmp" in found_store._h5 and str(found_idx) in found_store._h5["pdmp"]:
+                    pdmp_src_grp = found_store._h5["pdmp"][str(found_idx)]
+                elif (
+                    existing_dest_store is not None
+                    and prev_idx is not None
+                    and "pdmp" in existing_dest_store._h5
+                    and str(prev_idx) in existing_dest_store._h5["pdmp"]
+                ):
+                    pdmp_src_grp = existing_dest_store._h5["pdmp"][str(prev_idx)]
+                if pdmp_src_grp is not None:
+                    pdmp_dst = writer._h5.require_group("pdmp")
+                    writer._h5.copy(pdmp_src_grp, pdmp_dst, name=str(new_idx))
+
                 matched_pairs.append((ex_idx, new_idx))
 
         logger.info(
@@ -2382,6 +2425,246 @@ def consolidate_candidate_h5(
     finally:
         for st in stores.values():
             st.close()
+
+
+def attach_dynspecs_to_candidate_h5(
+    h5_path: Union[str, os.PathLike],
+    dynspecs_by_index: Mapping[int, Union[DynamicSpectrum, Mapping[str, Any]]],
+    *,
+    compression: Optional[str] = "lzf",
+    overwrite_existing: bool = True,
+) -> Path:
+    """Atomically attach phased dynamic spectra to an existing candidate HDF5 container.
+
+    Stages a temporary copy in the same directory as ``h5_path``, writes each
+    entry under ``/dynspecs/<idx>/`` (``data`` as float32 with LZF compression,
+    ``time`` and ``freq`` as float64, and optional ``time_raw`` as float64), and
+    atomically replaces ``h5_path`` via :func:`os.replace`.
+    """
+    dest = Path(h5_path)
+    if not dest.is_file():
+        raise FileNotFoundError(f"Candidate HDF5 container not found: {dest}")
+    if not dynspecs_by_index:
+        return dest
+
+    tmp_path = _make_temp_path(dest, suffix=".h5")
+    try:
+        shutil.copy2(str(dest), str(tmp_path))
+        ckw: Dict[str, Any] = {"compression": compression} if compression else {}
+        n_written = 0
+
+        with h5py.File(str(tmp_path), "r+") as f:
+            n_candidates = int(f["metadata"].shape[0]) if "metadata" in f else 0
+            ds_root = f.require_group("dynspecs")
+
+            for raw_idx, ds_obj in dynspecs_by_index.items():
+                idx = int(raw_idx)
+                if idx < 0 or idx >= n_candidates:
+                    raise IndexError(
+                        f"Candidate index {idx} out of range [0, {n_candidates}) in {dest}"
+                    )
+                ds_dict = ds_obj.to_dict() if isinstance(ds_obj, DynamicSpectrum) else dict(ds_obj)
+                data = ds_dict.get("data")
+                time_arr = ds_dict.get("time")
+                freq_arr = ds_dict.get("freq")
+                if data is None or time_arr is None or freq_arr is None:
+                    raise ValueError(
+                        f"Dynamic spectrum for index {idx} must provide 'data', 'time', and 'freq'."
+                    )
+                data_arr = np.asarray(data, dtype=np.float32)
+                if data_arr.ndim != 2:
+                    raise ValueError(
+                        f"Expected 2D dynamic spectrum for index {idx}, got shape {data_arr.shape}."
+                    )
+
+                key = str(idx)
+                if key in ds_root:
+                    if not overwrite_existing:
+                        continue
+                    del ds_root[key]
+
+                grp = ds_root.create_group(key)
+                grp.create_dataset("data", data=data_arr, dtype=np.float32, **ckw)
+                grp.create_dataset("time", data=np.asarray(time_arr, dtype=np.float64), dtype=np.float64)
+                grp.create_dataset("freq", data=np.asarray(freq_arr, dtype=np.float64), dtype=np.float64)
+                if ds_dict.get("time_raw") is not None:
+                    grp.create_dataset(
+                        "time_raw",
+                        data=np.asarray(ds_dict["time_raw"], dtype=np.float64),
+                        dtype=np.float64,
+                    )
+                n_written += 1
+
+            f.flush()
+
+        os.replace(str(tmp_path), str(dest))
+        logger.info("Attached %d dynamic spectrum/spectra -> %s", n_written, dest)
+        return dest
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _resolve_beam_ms_path(
+    beam: str,
+    obs_root: Optional[Union[str, os.PathLike]] = None,
+    ms_dirs: Optional[Sequence[Union[str, os.PathLike]]] = None,
+    ms_map: Optional[Mapping[str, Union[str, os.PathLike]]] = None,
+) -> Optional[Path]:
+    """Locate the Measurement Set corresponding to a normalised beam label (e.g. ``beam00``)."""
+    b_norm = normalise_beam(beam)
+    if not b_norm:
+        return None
+    if ms_map:
+        for k, v in ms_map.items():
+            if normalise_beam(k) == b_norm and v:
+                p = Path(v)
+                if p.is_dir():
+                    return p.resolve()
+
+    search_dirs: List[Path] = []
+    if ms_dirs:
+        for d in ms_dirs:
+            if d:
+                dp = Path(d)
+                if dp.is_dir() and dp not in search_dirs:
+                    search_dirs.append(dp)
+    if obs_root:
+        root = Path(obs_root)
+        for sub in (root / "native_combined", root):
+            if sub.is_dir() and sub not in search_dirs:
+                search_dirs.append(sub)
+
+    patterns = (
+        f"*{b_norm}*.uvsub.ms",
+        f"*{b_norm}*.ms",
+    )
+    for sdir in search_dirs:
+        for pat in patterns:
+            matches = sorted(p for p in sdir.glob(pat) if p.is_dir())
+            if matches:
+                return matches[0].resolve()
+    return None
+
+
+def enrich_consolidated_h5_with_dynspecs(
+    h5_path: Union[str, os.PathLike],
+    *,
+    obs_root: Optional[Union[str, os.PathLike]] = None,
+    ms_dirs: Optional[Sequence[Union[str, os.PathLike]]] = None,
+    ms_map: Optional[Mapping[str, Union[str, os.PathLike]]] = None,
+    pol: str = "I",
+    chunk_rows: int = 100000,
+    min_uv_distance_m: Optional[float] = None,
+    n_threads: Optional[int] = None,
+    compression: Optional[str] = "lzf",
+    overwrite_existing: bool = False,
+) -> Dict[str, int]:
+    """Extract and atomically embed full-observation phased dynamic spectra for consolidated exemplars.
+
+    Groups exemplars by beam and streams each beam's Measurement Set once via
+    :func:`fastducc.dynspec.extract_phased_dynamic_spectra_from_ms`.
+    """
+    from fastducc.dynspec import (
+        DEFAULT_MIN_UV_DISTANCE_M,
+        extract_phased_dynamic_spectra_from_ms,
+    )
+
+    dest = Path(h5_path)
+    if not dest.is_file():
+        raise FileNotFoundError(f"Consolidated HDF5 container not found: {dest}")
+
+    min_uv = DEFAULT_MIN_UV_DISTANCE_M if min_uv_distance_m is None else float(min_uv_distance_m)
+    by_beam: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    n_skipped_existing = 0
+    n_missing_coords = 0
+
+    with open_candidates(dest) as store:
+        has_ds_group = "dynspecs" in store._h5
+        existing_keys = set(store._h5["dynspecs"].keys()) if has_ds_group else set()
+        for idx in range(store.n_candidates):
+            if not overwrite_existing and str(idx) in existing_keys:
+                n_skipped_existing += 1
+                continue
+            rec = store[idx]
+            ra_deg = float(rec.ra_deg)
+            dec_deg = float(rec.dec_deg)
+            if not (np.isfinite(ra_deg) and np.isfinite(dec_deg)):
+                n_missing_coords += 1
+                continue
+            beam_key = normalise_beam(rec.beam)
+            by_beam[beam_key].append(
+                {
+                    "id": str(idx),
+                    "ra_deg": ra_deg,
+                    "dec_deg": dec_deg,
+                    "h5_index": idx,
+                }
+            )
+
+    dynspecs_by_index: Dict[int, Dict[str, Any]] = {}
+    n_missing_ms = 0
+    n_failed = 0
+
+    for beam_key, targets in sorted(by_beam.items()):
+        ms_path = _resolve_beam_ms_path(beam_key, obs_root=obs_root, ms_dirs=ms_dirs, ms_map=ms_map)
+        if ms_path is None:
+            logger.warning(
+                "No Measurement Set found for beam '%s' (%d exemplar(s)); skipping dynspec embedding.",
+                beam_key or "<unset>",
+                len(targets),
+            )
+            n_missing_ms += len(targets)
+            continue
+
+        logger.info(
+            "Extracting full-observation dynamic spectra for %d exemplar(s) in %s from %s...",
+            len(targets),
+            beam_key,
+            ms_path.name,
+        )
+        try:
+            specs = extract_phased_dynamic_spectra_from_ms(
+                ms_path=ms_path,
+                targets=targets,
+                chunk_rows=int(chunk_rows),
+                pol=str(pol),
+                verbose=False,
+                n_threads=n_threads,
+                min_uv_distance_m=min_uv,
+            )
+            for t in targets:
+                tid = t["id"]
+                if tid in specs:
+                    dynspecs_by_index[int(t["h5_index"])] = specs[tid]
+                else:
+                    n_failed += 1
+        except Exception as exc:
+            logger.error(
+                "Dynamic spectrum extraction failed for beam %s (%s): %s",
+                beam_key,
+                ms_path,
+                exc,
+                exc_info=True,
+            )
+            n_failed += len(targets)
+
+    if dynspecs_by_index:
+        attach_dynspecs_to_candidate_h5(
+            dest,
+            dynspecs_by_index,
+            compression=compression,
+            overwrite_existing=overwrite_existing,
+        )
+
+    return {
+        "n_embedded": len(dynspecs_by_index),
+        "n_skipped_existing": n_skipped_existing,
+        "n_missing_ms": n_missing_ms,
+        "n_missing_coords": n_missing_coords,
+        "n_failed": n_failed,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2573,5 +2856,7 @@ __all__ = [
     "is_valid_candidates_h5",
     "merge_candidate_h5",
     "consolidate_candidate_h5",
+    "attach_dynspecs_to_candidate_h5",
+    "enrich_consolidated_h5_with_dynspecs",
     "materialize_candidate_products_from_h5",
 ]
