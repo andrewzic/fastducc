@@ -1017,6 +1017,7 @@ def aggregate_observation_from_super_summaries(
             build_consolidated_h5_path,
             consolidate_candidate_h5,
             discover_trial_h5_files,
+            enrich_consolidated_h5_with_dynspecs,
         )
 
         h5_search_dirs = [out_dir, os.path.join(obs_root, "candidates")]
@@ -1042,6 +1043,25 @@ def aggregate_observation_from_super_summaries(
                     h5_index_col[ex_i] = int(new_i)
                 out_tab["products_h5"] = products_h5_col
                 out_tab["h5_index"] = h5_index_col
+                try:
+                    ds_summary = enrich_consolidated_h5_with_dynspecs(
+                        cons_h5_path,
+                        obs_root=obs_root,
+                    )
+                    logger.info(
+                        "[ObsSuper] Dynamic spectrum enrichment [%s]: embedded=%d, skipped=%d, missing_ms=%d, failed=%d",
+                        kind,
+                        ds_summary["n_embedded"],
+                        ds_summary["n_skipped_existing"],
+                        ds_summary["n_missing_ms"],
+                        ds_summary["n_failed"],
+                    )
+                except Exception as ds_exc:
+                    logger.warning(
+                        "[ObsSuper] Dynamic spectrum enrichment failed for %s: %s",
+                        cons_h5_path,
+                        ds_exc,
+                    )
     except Exception as e:
         logger.warning(f"[ObsSuper] Consolidated HDF5 build failed: {e}")
 
