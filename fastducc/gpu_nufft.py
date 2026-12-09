@@ -51,6 +51,12 @@ except Exception:
     HAS_CUPY_SPARSE = False
 
 from fastducc.ragged import RaggedDGAStore as FastduccRaggedDGAStore
+from fastducc.temporal_taper import (
+    apply_temporal_taper_cpu,
+    apply_temporal_taper_gpu,
+    normalise_taper_mode,
+    normalise_taper_window,
+)
 
 logger = logging.getLogger("fastducc.gpu_nufft")
 _POWER_SYNC_BYTES = 512 * 1024 * 1024
@@ -676,6 +682,13 @@ def _run_stage234_gpu(
     inplace_preprocess: bool,
     gpu_store_to_release: Optional[Any],
     raster_mode: str = "",
+    taper_window: str = "none",
+    taper_mode: str = "scan",
+    taper_alpha: float = 0.2,
+    taper_beta: float = 6.0,
+    taper_gap_thresh_s: float = 5.0,
+    taper_min_samples: int = 16,
+    tsamp: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Execute zero-copy Stage 2/3/4 directly on GPU buffers."""
     _ensure_periodicity_importable()
@@ -711,7 +724,14 @@ def _run_stage234_gpu(
         }
 
     t_start = time.time()
-    need_preproc = (uv_threshold > 0.0) or bool(detrend_uv) or (uv_block_mad_thresh > 0.0)
+    eff_taper_win = normalise_taper_window(taper_window)
+    eff_taper_mode = normalise_taper_mode(taper_mode)
+    need_preproc = (
+        (uv_threshold > 0.0)
+        or bool(detrend_uv)
+        or (uv_block_mad_thresh > 0.0)
+        or (eff_taper_win != "none")
+    )
     plan = None
     ws = None
     d_v_idx = None
@@ -756,6 +776,31 @@ def _run_stage234_gpu(
                         n_flagged,
                         m_total,
                     )
+
+            if eff_taper_win != "none" and work_vis.size > 0:
+                taper_stats = apply_temporal_taper_gpu(
+                    work_vis,
+                    d_vis_times,
+                    d_offsets=d_offsets,
+                    window=eff_taper_win,
+                    mode=eff_taper_mode,
+                    alpha=float(taper_alpha),
+                    beta=float(taper_beta),
+                    gap_thresh_s=float(taper_gap_thresh_s),
+                    dt=tsamp,
+                    min_samples=int(taper_min_samples),
+                    normalise=True,
+                )
+                logger.info(
+                    "  [DM=%.2f] GPU temporal taper (%s, mode=%s, segs=%d, ENBW=%.3f, rms_w=%.4f, zeroed=%d).",
+                    dm_val,
+                    taper_stats["window"],
+                    taper_stats["mode"],
+                    taper_stats["n_segments"],
+                    taper_stats["enbw"],
+                    taper_stats["rms_weight"],
+                    taper_stats["zeroed_samples"],
+                )
 
             t_stage2_start = time.time()
             d_v_idx = cp.ascontiguousarray(d_cell_uv[:, 0], dtype=cp.int32)
@@ -1072,6 +1117,13 @@ def _run_stage234_cpu(
     save_fullframes: bool,
     nthreads: int,
     raster_mode: str = "",
+    taper_window: str = "none",
+    taper_mode: str = "scan",
+    taper_alpha: float = 0.2,
+    taper_beta: float = 6.0,
+    taper_gap_thresh_s: float = 5.0,
+    taper_min_samples: int = 16,
+    tsamp: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Execute CPU fallback Stage 2/3/4 from a host :class:`RaggedDGAStore`."""
     _ensure_periodicity_importable()
@@ -1124,6 +1176,33 @@ def _run_stage234_cpu(
             local_offsets,
             z_thresh=float(uv_block_mad_thresh),
             min_samples=int(uv_mad_min_samples),
+        )
+
+    eff_taper_win = normalise_taper_window(taper_window)
+    eff_taper_mode = normalise_taper_mode(taper_mode)
+    if eff_taper_win != "none" and vis_data.size > 0:
+        taper_stats = apply_temporal_taper_cpu(
+            vis_data,
+            vis_times,
+            local_offsets=local_offsets,
+            window=eff_taper_win,
+            mode=eff_taper_mode,
+            alpha=float(taper_alpha),
+            beta=float(taper_beta),
+            gap_thresh_s=float(taper_gap_thresh_s),
+            dt=tsamp,
+            min_samples=int(taper_min_samples),
+            normalise=True,
+        )
+        logger.info(
+            "  [DM=%.2f] CPU temporal taper (%s, mode=%s, segs=%d, ENBW=%.3f, rms_w=%.4f, zeroed=%d).",
+            dm_val,
+            taper_stats["window"],
+            taper_stats["mode"],
+            taper_stats["n_segments"],
+            taper_stats["enbw"],
+            taper_stats["rms_weight"],
+            taper_stats["zeroed_samples"],
         )
 
     v_cos_t, v_sin_t = evaluate_ragged_temporal_nufft_batch(
@@ -1375,6 +1454,12 @@ def run_gpu_nufft_from_store(
     nthreads: int = 1,
     inplace_preprocess: bool = True,
     release_store: bool = False,
+    taper_window: str = "none",
+    taper_mode: str = "scan",
+    taper_alpha: float = 0.2,
+    taper_beta: float = 6.0,
+    taper_gap_thresh_s: float = 5.0,
+    taper_min_samples: int = 16,
 ) -> Dict[str, Any]:
     """
     Execute zero-copy Stage 2 (temporal NUFFT), Stage 3 (batched 2D C2R power
@@ -1442,6 +1527,13 @@ def run_gpu_nufft_from_store(
             inplace_preprocess=bool(inplace_preprocess),
             gpu_store_to_release=gpu_store if release_store else None,
             raster_mode=str(merged_attrs.get("raster_mode", "")),
+            taper_window=str(taper_window),
+            taper_mode=str(taper_mode),
+            taper_alpha=float(taper_alpha),
+            taper_beta=float(taper_beta),
+            taper_gap_thresh_s=float(taper_gap_thresh_s),
+            taper_min_samples=int(taper_min_samples),
+            tsamp=float(merged_attrs["tsamp"]) if "tsamp" in merged_attrs else dt,
         )
 
     host_store = gpu_store_to_host_ragged(
@@ -1486,6 +1578,13 @@ def run_gpu_nufft_from_store(
         save_fullframes=bool(save_fullframes),
         nthreads=int(nthreads),
         raster_mode=str(merged_attrs.get("raster_mode", "")),
+        taper_window=str(taper_window),
+        taper_mode=str(taper_mode),
+        taper_alpha=float(taper_alpha),
+        taper_beta=float(taper_beta),
+        taper_gap_thresh_s=float(taper_gap_thresh_s),
+        taper_min_samples=int(taper_min_samples),
+        tsamp=float(merged_attrs["tsamp"]) if "tsamp" in merged_attrs else dt,
     )
 
 

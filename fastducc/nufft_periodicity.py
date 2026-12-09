@@ -42,6 +42,11 @@ from fastducc import wcs as ducc_wcs
 from fastducc import detection
 from fastducc import candidates as cand_mod
 from fastducc import constants
+from fastducc.temporal_taper import (
+    compute_scan_taper_weights,
+    detect_scan_segments_cpu,
+    normalise_taper_window,
+)
 from fastducc.wgridded_nufft import wstacked_3d_nufft_block
 
 C = constants.c
@@ -84,6 +89,13 @@ def _process_block_and_save(
     supp_w: int = 4,
     w_oversampling: float = 1.5,
     min_uv_distance_m: float = 0.0,
+    taper_window: str = "none",
+    taper_alpha: float = 0.2,
+    taper_beta: float = 6.0,
+    taper_gap_thresh_s: float = 5.0,
+    taper_min_samples: int = 16,
+    scan_segments: Optional[np.ndarray] = None,
+    taper_inv_rms: Optional[float] = None,
 ) -> Dict:
     """
     Per-block worker:
@@ -125,6 +137,23 @@ def _process_block_and_save(
 
     t0 = float(times[0])
     t_rel = (times - t0).astype(np.float64)
+
+    eff_taper_win = normalise_taper_window(taper_window)
+    if eff_taper_win != "none":
+        w_row, _ = compute_scan_taper_weights(
+            times,
+            window=eff_taper_win,
+            alpha=float(taper_alpha),
+            beta=float(taper_beta),
+            gap_thresh_s=float(taper_gap_thresh_s),
+            dt=dt,
+            min_samples=int(taper_min_samples),
+            normalise=(taper_inv_rms is None),
+            scan_segments=scan_segments,
+        )
+        if taper_inv_rms is not None:
+            w_row = w_row * np.float32(taper_inv_rms)
+        vis = vis * w_row[:, None]
 
     pos = (fgrid >= 0.0)
     fkeep = fgrid[pos][kmin:]
@@ -315,6 +344,42 @@ def run_periodicity(args=None) -> str:
     do_wstacking = getattr(args, "do_wstacking", True)
     supp_w = getattr(args, "supp_w", 4)
     w_oversampling = getattr(args, "w_oversampling", 1.5)
+    taper_window = normalise_taper_window(getattr(args, "taper_window", "none"))
+    taper_alpha = float(getattr(args, "taper_alpha", 0.2))
+    taper_beta = float(getattr(args, "taper_beta", 6.0))
+    taper_gap_thresh_s = float(getattr(args, "taper_gap_thresh", 5.0))
+    taper_min_samples = int(getattr(args, "taper_min_samples", 16))
+    scan_segments = None
+    taper_inv_rms = None
+    if taper_window != "none":
+        scan_segments = detect_scan_segments_cpu(
+            ut,
+            gap_thresh_s=taper_gap_thresh_s,
+            dt=dt,
+            min_samples=taper_min_samples,
+        )
+        _, taper_stats = compute_scan_taper_weights(
+            ut,
+            window=taper_window,
+            alpha=taper_alpha,
+            beta=taper_beta,
+            gap_thresh_s=taper_gap_thresh_s,
+            dt=dt,
+            min_samples=taper_min_samples,
+            normalise=False,
+            scan_segments=scan_segments,
+        )
+        rms_w = float(taper_stats["rms_weight"])
+        taper_inv_rms = (1.0 / rms_w) if rms_w > 0.0 else 1.0
+        logger.info(
+            "Temporal Taper    : %s (alpha=%.2f, beta=%.2f, scans=%d, ENBW=%.3f, rms_w=%.4f)",
+            taper_window,
+            taper_alpha,
+            taper_beta,
+            taper_stats["n_segments"],
+            taper_stats["enbw"],
+            rms_w,
+        )
 
     logger.info("Starting NUFFT Periodicity Search")
     logger.info(f"Target MS         : {args.msname}")
@@ -399,6 +464,13 @@ def run_periodicity(args=None) -> str:
                     do_wstacking=do_wstacking,
                     supp_w=supp_w,
                     w_oversampling=w_oversampling,
+                    taper_window=taper_window,
+                    taper_alpha=taper_alpha,
+                    taper_beta=taper_beta,
+                    taper_gap_thresh_s=taper_gap_thresh_s,
+                    taper_min_samples=taper_min_samples,
+                    scan_segments=scan_segments,
+                    taper_inv_rms=taper_inv_rms,
                 )
                 tasks.append(kw)
 
@@ -453,6 +525,13 @@ def run_periodicity(args=None) -> str:
                     do_wstacking=do_wstacking,
                     supp_w=supp_w,
                     w_oversampling=w_oversampling,
+                    taper_window=taper_window,
+                    taper_alpha=taper_alpha,
+                    taper_beta=taper_beta,
+                    taper_gap_thresh_s=taper_gap_thresh_s,
+                    taper_min_samples=taper_min_samples,
+                    scan_segments=scan_segments,
+                    taper_inv_rms=taper_inv_rms,
                 )
                 X_blk = meta["X"]
                 t0 = meta["t0"]
@@ -539,6 +618,14 @@ def run_periodicity(args=None) -> str:
                     do_wstacking,
                     supp_w,
                     w_oversampling,
+                    0.0,
+                    taper_window,
+                    taper_alpha,
+                    taper_beta,
+                    taper_gap_thresh_s,
+                    taper_min_samples,
+                    scan_segments,
+                    taper_inv_rms,
                 )
                 futures.append(fut)
 
