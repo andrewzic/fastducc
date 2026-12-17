@@ -2103,6 +2103,19 @@ class CandidateStore(Mapping):
             hits = np.flatnonzero(mask)
             if hits.size > 0:
                 return int(hits[int(np.argmax(meta["snr"][hits]))])
+            # If sky-matched search missed only because the exemplar uses a harmonic period,
+            # fall back to the highest-S/N candidate at the same sky position (and beam/DM).
+            if has_sky and period_s is not None and np.isfinite(period_s) and period_s > 0:
+                sky_mask = np.isfinite(seps) & (seps <= float(sky_tol_arcsec))
+                if beam and "beam" in names:
+                    b_enc = _encode_fixed_str(normalise_beam(beam), 16)
+                    if b_enc:
+                        sky_mask &= meta["beam"] == b_enc
+                if dm is not None and np.isfinite(dm) and "dm" in names:
+                    sky_mask &= np.isclose(meta["dm"], float(dm), rtol=1e-3, atol=0.05)
+                sky_hits = np.flatnonzero(sky_mask)
+                if sky_hits.size > 0:
+                    return int(sky_hits[int(np.argmax(meta["snr"][sky_hits]))])
 
         if srcname and "srcname" in names and not has_sky and not (period_s is not None and np.isfinite(period_s) and period_s > 0):
             target = _encode_fixed_str(srcname, 48)
