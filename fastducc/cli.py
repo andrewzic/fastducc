@@ -47,6 +47,10 @@ def build_cli_aggregate(argv: Sequence[str] | None = None) -> argparse.Namespace
     p.add_argument("--max-n-candidates-per-source", "--max-candidates-per-source", "--max-N-candidates-per-source",
                    type=int, default=100,
                    help="Maximum events per candidate source to retain in summary (default: 100)")
+    p.add_argument("--psrcat-path", default=None, help="Override path to PSRCAT CSV catalogue (default: packaged file)")
+    p.add_argument("--racs-path", default=None, help="Override path to RACS VOTable catalogue (default: packaged file)")
+    p.add_argument("--match-radius-arcsec", type=float, default=40.0,
+                   help="Spatial match radius in arcsec for PSRCAT/RACS crossmatching (default: 40.0)")
     p.add_argument("-v", "--verbose", action="store_true", help="Enable verbose debug logging")
     return p.parse_args(argv)
 

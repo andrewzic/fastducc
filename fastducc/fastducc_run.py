@@ -493,6 +493,9 @@ def aggregate_main(argv=None):
         out_dir=args.outdir,
         pattern=args.pattern,
         max_n_candidates_per_source=args.max_n_candidates_per_source,
+        psrcat_csv_path=getattr(args, "psrcat_path", None) or psrcat_path,
+        racs_vot_path=getattr(args, "racs_path", None) or racs_path,
+        match_radius_arcsec=float(getattr(args, "match_radius_arcsec", 40.0)),
     )
     return 0
 

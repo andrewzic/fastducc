@@ -400,6 +400,9 @@ def aggregate_beam_candidate_tables(
     sky_tol_arcsec: float = 35.0,
     out_dir: Optional[str] = None,
     max_n_candidates_per_source: Optional[int] = 100,
+    psrcat_csv_path: Optional[str] = None,
+    racs_vot_path: Optional[str] = None,
+    match_radius_arcsec: float = 40.0,
 ) -> Table:
     """
     Crossmatch candidates across beams within each scan and build a field-level summary,
@@ -715,6 +718,21 @@ def aggregate_beam_candidate_tables(
 
     super_tab = Table(rows=[[r.get(c) for c in super_cols] for r in super_rows], names=super_cols)
 
+    eff_psrcat = psrcat_csv_path if (psrcat_csv_path and os.path.exists(psrcat_csv_path)) else None
+    eff_racs = racs_vot_path if (racs_vot_path and os.path.exists(racs_vot_path)) else None
+    if psrcat_csv_path and eff_psrcat is None:
+        logger.warning("[Aggregate] PSRCAT catalogue not found at '%s'; skipping PSRCAT crossmatch.", psrcat_csv_path)
+    if racs_vot_path and eff_racs is None:
+        logger.warning("[Aggregate] RACS catalogue not found at '%s'; skipping RACS crossmatch.", racs_vot_path)
+    if len(super_tab) > 0 and (eff_psrcat or eff_racs):
+        super_tab = annotate_observation_with_catalogs(
+            super_tab,
+            psrcat_csv_path=eff_psrcat,
+            racs_vot_path=eff_racs,
+            match_radius_arcsec=match_radius_arcsec,
+            simbad_enable=False,
+        )
+
     try:
         super_csv = out_csv.replace("_summary.csv", "_super_summary.csv") if out_csv else None
         super_vot = out_vot.replace("_summary.vot", "_super_summary.vot") if out_vot else None
@@ -740,6 +758,9 @@ def aggregate_observation(
     out_dir: Optional[str] = None,
     pattern: Optional[str] = None,
     max_n_candidates_per_source: Optional[int] = 100,
+    psrcat_csv_path: Optional[str] = None,
+    racs_vot_path: Optional[str] = None,
+    match_radius_arcsec: float = 40.0,
 ) -> Table:
     """Discover per-beam candidate tables under obs_root and write a field-level summary."""
     kind = kind.lower().strip()
@@ -762,6 +783,9 @@ def aggregate_observation(
         sky_tol_arcsec=sky_tol_arcsec,
         out_dir=out_dir,
         max_n_candidates_per_source=max_n_candidates_per_source,
+        psrcat_csv_path=psrcat_csv_path,
+        racs_vot_path=racs_vot_path,
+        match_radius_arcsec=match_radius_arcsec,
     )
 
 
