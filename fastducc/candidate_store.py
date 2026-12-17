@@ -1959,6 +1959,24 @@ class CandidateStore(Mapping):
             "f_off_res": rec.f_off_res,
         }
 
+    @staticmethod
+    def _sky_sep_arcsec(
+        ra1_deg: np.ndarray,
+        dec1_deg: np.ndarray,
+        ra2_deg: float,
+        dec2_deg: float,
+    ) -> np.ndarray:
+        """Great-circle angular separation in arcseconds via the haversine formula."""
+        ra1 = np.deg2rad(np.asarray(ra1_deg, dtype=np.float64))
+        dec1 = np.deg2rad(np.asarray(dec1_deg, dtype=np.float64))
+        ra2 = np.deg2rad(float(ra2_deg))
+        dec2 = np.deg2rad(float(dec2_deg))
+        dra = ra1 - ra2
+        ddec = dec1 - dec2
+        a = np.sin(0.5 * ddec) ** 2 + np.cos(dec1) * np.cos(dec2) * np.sin(0.5 * dra) ** 2
+        a = np.clip(a, 0.0, 1.0)
+        return np.rad2deg(2.0 * np.arcsin(np.sqrt(a))) * 3600.0
+
     def find_candidate_index(
         self,
         *,
@@ -1972,6 +1990,9 @@ class CandidateStore(Mapping):
         width_samples: Optional[int] = None,
         x: Optional[int] = None,
         y: Optional[int] = None,
+        ra_deg: Optional[float] = None,
+        dec_deg: Optional[float] = None,
+        sky_tol_arcsec: float = 60.0,
     ) -> Optional[int]:
         """Locate a candidate 0-based row index by direct ``h5_index`` or metadata predicates."""
         n = self.n_candidates
@@ -1979,6 +2000,15 @@ class CandidateStore(Mapping):
             return None
         meta = self.metadata
         names = set(meta.dtype.names or ())
+        has_sky = (
+            ra_deg is not None
+            and dec_deg is not None
+            and np.isfinite(float(ra_deg))
+            and np.isfinite(float(dec_deg))
+            and "ra_deg" in names
+            and "dec_deg" in names
+        )
+        has_xy = x is not None and y is not None and int(x) >= 0 and int(y) >= 0 and "x" in names and "y" in names
 
         if h5_index is not None and 0 <= int(h5_index) < n:
             idx_cand = int(h5_index)
@@ -2001,8 +2031,17 @@ class CandidateStore(Mapping):
             if width_samples is not None and int(width_samples) > 0 and "width_samples" in names:
                 row_ok &= bool(int(meta["width_samples"][idx_cand]) == int(width_samples))
                 has_numeric_pred = True
-            if x is not None and y is not None and int(x) >= 0 and int(y) >= 0 and "x" in names and "y" in names:
+            if has_xy:
                 row_ok &= bool(int(meta["x"][idx_cand]) == int(x) and int(meta["y"][idx_cand]) == int(y))
+                has_numeric_pred = True
+            if has_sky:
+                sep = float(self._sky_sep_arcsec(
+                    np.asarray([meta["ra_deg"][idx_cand]], dtype=np.float64),
+                    np.asarray([meta["dec_deg"][idx_cand]], dtype=np.float64),
+                    float(ra_deg),
+                    float(dec_deg),
+                )[0])
+                row_ok &= bool(np.isfinite(sep) and sep <= float(sky_tol_arcsec))
                 has_numeric_pred = True
             if not has_numeric_pred and srcname and "srcname" in names:
                 row_ok &= bool(meta["srcname"][idx_cand] == _encode_fixed_str(srcname, 48))
@@ -2039,8 +2078,12 @@ class CandidateStore(Mapping):
         if width_samples is not None and int(width_samples) > 0 and "width_samples" in names:
             mask &= meta["width_samples"] == int(width_samples)
             used_predicate = True
-        if x is not None and y is not None and int(x) >= 0 and int(y) >= 0:
+        if has_xy:
             mask &= (meta["x"] == int(x)) & (meta["y"] == int(y))
+            used_predicate = True
+        if has_sky:
+            seps = self._sky_sep_arcsec(meta["ra_deg"], meta["dec_deg"], float(ra_deg), float(dec_deg))
+            mask &= np.isfinite(seps) & (seps <= float(sky_tol_arcsec))
             used_predicate = True
         if srcname and "srcname" in names:
             target = _encode_fixed_str(srcname, 48)
@@ -2048,13 +2091,20 @@ class CandidateStore(Mapping):
             if np.any(s_mask):
                 hits = np.flatnonzero(s_mask)
                 return int(hits[int(np.argmax(meta["snr"][hits]))])
+            # Without sky, pixel, period, or time predicates, do not fall back to an unrelated source in the same beam/DM
+            has_event_pred = (
+                (period_s is not None and np.isfinite(period_s) and period_s > 0)
+                or (time_center is not None and np.isfinite(time_center))
+            )
+            if not has_sky and not has_xy and not has_event_pred:
+                return None
 
         if used_predicate:
             hits = np.flatnonzero(mask)
             if hits.size > 0:
                 return int(hits[int(np.argmax(meta["snr"][hits]))])
 
-        if srcname and "srcname" in names and not (period_s is not None and np.isfinite(period_s) and period_s > 0):
+        if srcname and "srcname" in names and not has_sky and not (period_s is not None and np.isfinite(period_s) and period_s > 0):
             target = _encode_fixed_str(srcname, 48)
             hits = np.flatnonzero(meta["srcname"] == target)
             if hits.size > 0:
@@ -2368,6 +2418,7 @@ def consolidate_candidate_h5(
     field: str = "",
     cutout_size: Optional[int] = None,
     compression: Optional[str] = "lzf",
+    sky_tol_arcsec: float = 60.0,
 ) -> Tuple[Path, List[Tuple[int, int]]]:
     """Build a consolidated observation-level HDF5 containing ONLY exemplar candidates.
 
@@ -2489,6 +2540,8 @@ def consolidate_candidate_h5(
                 w_val = _safe_int(row.get("max_snr_width", row.get("width_samples")), -1)
                 x_val = _safe_int(row.get("x"), -1)
                 y_val = _safe_int(row.get("y"), -1)
+                ra_val = _safe_float(row.get("ra_deg"), float("nan"))
+                dec_val = _safe_float(row.get("dec_deg"), float("nan"))
                 srcname = _decode_fixed_str(row.get("srcname"))
 
                 # Build prioritised list of candidate source stores
@@ -2530,6 +2583,9 @@ def consolidate_candidate_h5(
                         width_samples=w_val if w_val > 0 else None,
                         x=x_val if x_val >= 0 else None,
                         y=y_val if y_val >= 0 else None,
+                        ra_deg=ra_val if np.isfinite(ra_val) else None,
+                        dec_deg=dec_val if np.isfinite(dec_val) else None,
+                        sky_tol_arcsec=sky_tol_arcsec,
                     )
                     if idx is not None:
                         found_store = st
