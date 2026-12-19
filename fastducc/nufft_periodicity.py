@@ -96,6 +96,9 @@ def _process_block_and_save(
     taper_min_samples: int = 16,
     scan_segments: Optional[np.ndarray] = None,
     taper_inv_rms: Optional[float] = None,
+    corr_mode: Optional[str] = None,
+    basis: str = "auto",
+    single_pol: str = "XX",
 ) -> Dict:
     """
     Per-block worker:
@@ -117,14 +120,44 @@ def _process_block_and_save(
         times = T.getcol(time_col, startrow=min_row, nrow=num_rows)[rel_rows]
         data = T.getcol(data_col, startrow=min_row, nrow=num_rows)[rel_rows]
         flags = T.getcol('FLAG', startrow=min_row, nrow=num_rows)[rel_rows]
+        flag_row = T.getcol('FLAG_ROW', startrow=min_row, nrow=num_rows)[rel_rows] if 'FLAG_ROW' in colnames else None
+        if corr_mode is not None:
+            if 'WEIGHT_SPECTRUM' in colnames:
+                wgt_raw = T.getcol('WEIGHT_SPECTRUM', startrow=min_row, nrow=num_rows)[rel_rows]
+            elif 'WEIGHT' in colnames:
+                w_row = T.getcol('WEIGHT', startrow=min_row, nrow=num_rows)[rel_rows]
+                wgt_raw = np.broadcast_to(w_row[:, None, :], data.shape).copy()
+            else:
+                wgt_raw = np.ones(data.shape, dtype=np.float32)
 
-    if chan_sel is None:
-        vis = data[:, :, pol].astype(np.complex64)
-        flg = flags[:, :, pol].copy()
+    if corr_mode is not None:
+        from fastducc import imaging as _imaging
+        labels, lbl2idx = ms_utils.get_corr_label_indices(ms_path)
+        if chan_sel is not None:
+            s, e = chan_sel
+            data = data[:, s:e, :]
+            flags = flags[:, s:e, :]
+            wgt_raw = wgt_raw[:, s:e, :]
+        good = ~flags
+        if flag_row is not None:
+            good &= (~flag_row[:, None, None])
+        wgt_clean = np.where(good, wgt_raw, 0.0)
+        vis_2d, wgt_2d = _imaging._collapse_correlations(
+            data, wgt_clean, str(corr_mode), str(basis), str(single_pol),
+            True, int(pol) if int(pol) >= 0 else None, labels, lbl2idx,
+        )
+        vis = vis_2d.astype(np.complex64, copy=False)
+        flg = wgt_2d <= 0.0
     else:
-        s, e = chan_sel
-        vis = data[:, s:e, pol].astype(np.complex64)
-        flg = flags[:, s:e, pol].copy()
+        if chan_sel is None:
+            vis = data[:, :, pol].astype(np.complex64)
+            flg = flags[:, :, pol].copy()
+        else:
+            s, e = chan_sel
+            vis = data[:, s:e, pol].astype(np.complex64)
+            flg = flags[:, s:e, pol].copy()
+        if flag_row is not None:
+            flg = flg | flag_row[:, None]
 
     if min_uv_distance_m > 0.0:
         uv_dist_m = np.hypot(uvw_m[:, 0], uvw_m[:, 1])
@@ -471,6 +504,9 @@ def run_periodicity(args=None) -> str:
                     taper_min_samples=taper_min_samples,
                     scan_segments=scan_segments,
                     taper_inv_rms=taper_inv_rms,
+                    corr_mode=getattr(args, "corr_mode", None),
+                    basis=getattr(args, "basis", "auto"),
+                    single_pol=getattr(args, "single_pol", "XX"),
                 )
                 tasks.append(kw)
 
@@ -532,6 +568,9 @@ def run_periodicity(args=None) -> str:
                     taper_min_samples=taper_min_samples,
                     scan_segments=scan_segments,
                     taper_inv_rms=taper_inv_rms,
+                    corr_mode=getattr(args, "corr_mode", None),
+                    basis=getattr(args, "basis", "auto"),
+                    single_pol=getattr(args, "single_pol", "XX"),
                 )
                 X_blk = meta["X"]
                 t0 = meta["t0"]
@@ -626,6 +665,9 @@ def run_periodicity(args=None) -> str:
                     taper_min_samples,
                     scan_segments,
                     taper_inv_rms,
+                    corr_mode=getattr(args, "corr_mode", None),
+                    basis=getattr(args, "basis", "auto"),
+                    single_pol=getattr(args, "single_pol", "XX"),
                 )
                 futures.append(fut)
 

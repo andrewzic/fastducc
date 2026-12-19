@@ -228,12 +228,15 @@ def get_timebin(t_main, time_col: str) -> float:
     return timebin
 
 
-def derive_paths(msname: str):
+def derive_paths(msname: str, candidates_dir: str | None = None):
     ms_path = os.path.abspath(msname.rstrip('/'))
     ms_dir  = os.path.dirname(ms_path)
     ms_tag  = os.path.basename(ms_path)
     ms_base = ms_tag[:-3] if ms_tag.endswith('.ms') else ms_tag
-    candidates_dir = os.path.join(ms_dir, "candidates")
+    if candidates_dir is not None and str(candidates_dir).strip():
+        candidates_dir = os.path.abspath(str(candidates_dir))
+    else:
+        candidates_dir = os.path.join(ms_dir, "candidates")
     os.makedirs(candidates_dir, exist_ok=True)
 
     def chunk_prefix_root(start_idx: int) -> str:

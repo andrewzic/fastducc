@@ -69,6 +69,7 @@ class Config:
     raster_uv_threshold: float = 0.0
     dm_tol: float = 1.0
     product_format: str = "hdf5"
+    detect_negative: bool = False
 
 @dataclass
 class WelfordState:

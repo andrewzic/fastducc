@@ -20,6 +20,7 @@ def boxcar_search_time(
     use_local_threshold: bool = True,
     local_window_size: int = 64,
     dm: float = 0.0,
+    detect_negative: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[int, np.ndarray]]]:
     """
     Numba-accelerated SNR computations.
@@ -141,8 +142,9 @@ def boxcar_search_time(
         if return_snr_cubes:
             snr_cubes[w] = snr.astype(np.float32, copy=False)
 
-        # threshold
-        hits = np.where(snr >= threshold_sigma)
+        # threshold (two-sided |SNR| for signed polarisations such as Stokes V)
+        score = np.abs(snr) if detect_negative else snr
+        hits = np.where(score >= threshold_sigma)
         t0_idx, ys, xs = hits
         if t0_idx.size == 0:
             continue
@@ -152,7 +154,7 @@ def boxcar_search_time(
 
         # Top-K per width
         if keep_top_k is not None and t0_idx.size > keep_top_k:
-            order = np.argsort(snr[t0_idx, ys, xs])[::-1]
+            order = np.argsort(score[t0_idx, ys, xs])[::-1]
             sel = order[:keep_top_k]
             t0_idx, ys, xs, centers = t0_idx[sel], ys[sel], xs[sel], centers[sel]
 
@@ -166,6 +168,7 @@ def boxcar_search_time(
 
             center_idx  = t0 + (w // 2)
             time_center = 0.5 * (time_start + time_end)
+            raw_snr = float(snr[t0, ys[i], xs[i]])
 
             det = {
                 "time_start": time_start,
@@ -179,12 +182,15 @@ def boxcar_search_time(
                 "x": int(xs[i]),
                 "width_samples": int(w),
                 "dm": float(dm),
-                "snr": float(snr[t0, ys[i], xs[i]]),
+                "snr": float(abs(raw_snr)) if detect_negative else raw_snr,
                 # value_sum is useful only for spatial_per_window
-                "value_sum": float(snr[t0, ys[i], xs[i]]) if std_mode != "spatial_per_window" else float(
+                "value_sum": raw_snr if std_mode != "spatial_per_window" else float(
                     kernels._moving_sum_from_csum(csum, w)[t0, ys[i], xs[i]]
                 ),
             }
+            if detect_negative:
+                det["signed_snr"] = raw_snr
+                det["pol_sign"] = 1 if raw_snr >= 0.0 else -1
 
             from fastducc.filters import is_zero_flux_candidate
             if is_zero_flux_candidate(det, cube):

@@ -413,6 +413,16 @@ def _build_cfg_wcs_full(cfg: Config):
     )
 
 
+def _cfg_pol_label(cfg: Config) -> str:
+    """Resolve canonical polarisation label ('I', 'V', or single-pol name) from Config."""
+    cm = str(getattr(cfg, "corr_mode", "single")).strip()
+    if cm == "stokesV":
+        return "V"
+    if cm in ("stokesI", "stokes_i", "average"):
+        return "I"
+    return str(getattr(cfg, "single_pol", "XX"))
+
+
 def _write_obs_variance_h5(
     *,
     cfg: Config,
@@ -441,7 +451,7 @@ def _write_obs_variance_h5(
             ra_deg = float(cand.get("ra_deg", np.degrees(cand["ra_rad"])))
             dec_deg = float(cand.get("dec_deg", np.degrees(cand["dec_rad"])))
             targets.append({"id": cand["srcname"], "ra_deg": ra_deg, "dec_deg": dec_deg})
-        pol_str = "I" if getattr(cfg, "corr_mode", "stokes_i") == "stokes_i" else getattr(cfg, "single_pol", "XX")
+        pol_str = _cfg_pol_label(cfg)
         min_uv_m = float(getattr(cfg, "min_uv_distance_m", 0.0) or 0.0)
         raw_ds = dynspec.extract_phased_dynamic_spectra_from_ms(
             cfg.msname,
@@ -471,6 +481,7 @@ def _write_obs_variance_h5(
         c_meta["origin_ms"] = origin_ms
         c_meta["dm"] = float(dm_val)
         c_meta["method"] = "variance"
+        c_meta.setdefault("pol", _cfg_pol_label(cfg))
         c_meta["var_highpass_cutoff_sec"] = float(cfg.var_highpass_cutoff_sec)
 
         arr: dict = {
@@ -651,7 +662,7 @@ def _extract_chunk_dynspecs_for_candidates(
     if not unique_targets:
         return {}
 
-    pol_label = "I" if cfg.corr_mode in ("stokesI", "average") else str(cfg.single_pol)
+    pol_label = _cfg_pol_label(cfg)
     min_uv_m = (
         float(cfg.min_uv_distance_m)
         if getattr(cfg, "min_uv_distance_m", None) is not None
@@ -1081,6 +1092,7 @@ def _process_variance_chunk_dm(
                 for cand in annotated_var:
                     cand["scan_id"] = scan_id_str
                     cand["dm"] = dm_val
+                    cand["pol"] = _cfg_pol_label(cfg)
                     cand["origin_ms"] = os.path.basename(cfg.msname)
                     if "ra_deg" not in cand and "ra_rad" in cand:
                         cand["ra_deg"] = float(np.degrees(cand["ra_rad"]))
@@ -1173,6 +1185,7 @@ def _process_boxcar_chunk_dm(
                 use_local_threshold=cfg.use_local_threshold,
                 local_window_size=cfg.local_window_size,
                 dm=dm_val,
+                detect_negative=bool(getattr(cfg, "detect_negative", False)),
             )
             has_any_hits = any(len(v) > 0 for v in dets_by_w.values())
             host_cube = get_host_cube() if (has_any_hits and get_host_cube is not None) else None
@@ -1198,12 +1211,14 @@ def _process_boxcar_chunk_dm(
                 use_local_threshold=cfg.use_local_threshold,
                 local_window_size=cfg.local_window_size,
                 dm=dm_val,
+                detect_negative=bool(getattr(cfg, "detect_negative", False)),
             )
             dets_by_w = filters.nms_snr_maps_per_width(
                 snr_cubes, times,
                 threshold_sigma=cfg.boxcar_threshold,
                 spatial_radius=cfg.nms_radius, time_radius=2, valid_mask=None,
-                cube=cube
+                cube=cube,
+                detect_negative=bool(getattr(cfg, "detect_negative", False)),
             )
             final_dets = filters.group_filter_across_widths(
                 dets_by_w, times,
@@ -1226,6 +1241,7 @@ def _process_boxcar_chunk_dm(
             for cand in annotated:
                 cand["scan_id"] = scan_id_str
                 cand["dm"] = dm_val
+                cand["pol"] = _cfg_pol_label(cfg)
                 cand["origin_ms"] = os.path.basename(cfg.msname)
                 if "ra_deg" not in cand and "ra_rad" in cand:
                     cand["ra_deg"] = float(np.degrees(cand["ra_rad"]))

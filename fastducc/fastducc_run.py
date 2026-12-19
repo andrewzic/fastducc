@@ -79,12 +79,18 @@ def build_cli(argv=None):
     parser.add_argument('--msname', required=True, help='Path to Measurement Set')
     parser.add_argument('--chunk-size', type=int, default=512,
                         help='Number of time samples per chunk (default: 512)')
-    parser.add_argument('--corr-mode', choices=['average','stokesI','single'], default='single',
+    parser.add_argument('--corr-mode', choices=['average','stokesI','stokesV','single'], default='single',
                         help='Correlation handling mode (default: single)')
     parser.add_argument('--basis', choices=['auto','linear','circular'], default='linear',
-                        help='Basis for stokesI (default: auto)')
+                        help='Feed basis for stokesI/stokesV (default: linear)')
     parser.add_argument('--single-pol', default='XX',
                         help='Single pol to image when corr-mode=single (default: XX)')
+    parser.add_argument('--candidates-dir', '--outdir', dest='candidates_dir', default=None,
+                        help='Override output directory for per-beam candidate catalogues and HDF5 containers (default: <ms_dir>/candidates)')
+    parser.add_argument('--detect-negative', dest='detect_negative', action='store_true', default=None,
+                        help='Enable two-sided (|SNR|) boxcar detection for signed polarisations (enabled automatically for stokesV)')
+    parser.add_argument('--no-detect-negative', dest='detect_negative', action='store_false',
+                        help='Restrict boxcar detection to positive S/N only')
     parser.add_argument('--data-column', default='DATA', help='Which data column to image from the measurement set (default: DATA)')
     parser.add_argument('--npix-x', type=int, default=384)
     parser.add_argument('--npix-y', type=int, default=384)
@@ -475,6 +481,11 @@ def make_config(args, paths) -> Config:
         raster_uv_threshold=float(getattr(args, "raster_uv_threshold", 0.0)),
         dm_tol=float(getattr(args, "dm_tol", 1.0)),
         product_format=str(getattr(args, "product_format", "hdf5")).strip().lower(),
+        detect_negative=(
+            bool(args.detect_negative)
+            if getattr(args, "detect_negative", None) is not None
+            else (str(args.corr_mode).strip() == "stokesV")
+        ),
     )
 
 def main_serial(args):
@@ -518,6 +529,7 @@ def aggregate_obs_main(argv=None):
         render_summary_plots=getattr(args, "render_summary_plots", False),
         summary_top_events_per_source=getattr(args, "summary_top_events_per_source", 5),
         continuum_dir=getattr(args, "continuum_dir", None),
+        pol=getattr(args, "pol", None),
     )
     return 0
 
@@ -525,7 +537,10 @@ def aggregate_obs_main(argv=None):
 
 def run_pipeline(args):
     log_memory("Before derive_paths and make_config")
-    ms_base, candidates_dir, chunk_prefix_root, all_prefix_root = ms_utils.derive_paths(args.msname)
+    ms_base, candidates_dir, chunk_prefix_root, all_prefix_root = ms_utils.derive_paths(
+        args.msname,
+        candidates_dir=getattr(args, "candidates_dir", None),
+    )
     cfg = make_config(args, (ms_base, candidates_dir, chunk_prefix_root, all_prefix_root))
 
     # Compute chunk bounds (using casacore once in the driver)

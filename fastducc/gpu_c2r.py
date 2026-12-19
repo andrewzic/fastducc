@@ -459,7 +459,13 @@ def halfplane_grid_to_dirty_cube_gpu(
             else 0
         )
 
-        batch_sz = max(1, min(int(c2r_batch_size), nt))
+        try:
+            free_vram, _ = cp.cuda.runtime.memGetInfo()
+            bytes_per_frame = max(1, 20 * int(nv) * int(eff_grid_nu))
+            max_by_vram = max(1, int(0.30 * free_vram) // bytes_per_frame)
+        except Exception:
+            max_by_vram = nt
+        batch_sz = max(1, min(int(c2r_batch_size), nt, max_by_vram))
         owned_ws = workspace is None
         ws = workspace if workspace is not None else HalfPlaneC2RWorkspace.create(
             max_batch=batch_sz, nv=nv, nu=eff_grid_nu, ny=ny, nx=nx, device_id=device_id
@@ -537,7 +543,13 @@ def sparse_active_to_dirty_cube_gpu(
             else 0
         )
 
-        batch_sz = max(1, min(int(c2r_batch_size), nt))
+        try:
+            free_vram, _ = cp.cuda.runtime.memGetInfo()
+            bytes_per_frame = max(1, 20 * int(nv) * int(eff_grid_nu))
+            max_by_vram = max(1, int(0.30 * free_vram) // bytes_per_frame)
+        except Exception:
+            max_by_vram = nt
+        batch_sz = max(1, min(int(c2r_batch_size), nt, max_by_vram))
         owned_ws = workspace is None
         ws = workspace if workspace is not None else HalfPlaneC2RWorkspace.create(
             max_batch=batch_sz, nv=nv_i, nu=eff_grid_nu, ny=ny, nx=nx, device_id=device_id

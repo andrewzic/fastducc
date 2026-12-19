@@ -2139,7 +2139,7 @@ def build_cli_cube(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--npix-y", type=int, default=384)
     parser.add_argument("--pixsize-arcsec", type=float, default=22.0)
     parser.add_argument("--data-column", default="DATA")
-    parser.add_argument("--corr-mode", choices=["average", "stokesI", "single"], default="single")
+    parser.add_argument("--corr-mode", choices=["average", "stokesI", "stokesV", "single"], default="single")
     parser.add_argument("--single-pol", default="XX")
     parser.add_argument("--basis", choices=["auto", "linear", "circular"], default="linear")
     parser.add_argument("--field-name", default=None)

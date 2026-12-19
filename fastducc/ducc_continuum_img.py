@@ -11,10 +11,10 @@ except Exception as e:
 def main():
     parser = argparse.ArgumentParser(description='Image MS in time chunks using ducc0 wgridder')
     parser.add_argument('--msname', required=True, help='Path to Measurement Set')
-    parser.add_argument('--corr-mode', choices=['average','stokesI','single'], default='single',
+    parser.add_argument('--corr-mode', choices=['average','stokesI','stokesV','single'], default='single',
                         help='Correlation handling mode (default: single)')
     parser.add_argument('--basis', choices=['auto','linear','circular'], default='linear',
-                        help='Basis for stokesI (default: auto)')
+                        help='Feed basis for stokesI/stokesV (default: linear)')
     parser.add_argument('--single-pol', default='XX',
                         help='Single pol to image when corr-mode=single (default: XX)')
     parser.add_argument('--data-column', default='DATA', help='Which data column to image from the measurement set (default: DATA)')

@@ -198,7 +198,7 @@ __device__ __forceinline__ void splat_bilinear_corners(
 /**
  * Stage streamed Measurement Set row buffers directly into GPU 3D staging
  * tensors, performing flagging, minimum UV-distance masking, and correlation
- * collapse ('single', 'average', or 'stokesI') matching
+ * collapse ('single', 'average', 'stokesI', or 'stokesV') matching
  * ``fastducc.imaging._collapse_correlations``.
  *
  * Launch geometry:
@@ -356,6 +356,52 @@ extern "C" __global__ void stage_ms_rows_kernel(
                 } else if (present2) {
                     vis_out = v2;
                     wgt_out = w2;
+                }
+            } else if (corr_mode_id == 3 || corr_mode_id == 4) {
+                // Stokes V: linear (-i/2)*(XY - YX) [mode 3] or circular (1/2)*(RR - LL) [mode 4].
+                // Both hands must be unflagged with positive finite weight.
+                bool present1 = false;
+                bool present2 = false;
+                float2 v1 = make_float2(0.0f, 0.0f);
+                float2 v2 = make_float2(0.0f, 0.0f);
+                float w1 = 0.0f;
+                float w2 = 0.0f;
+
+                if (corr_idx_0 >= 0 && corr_idx_0 < ncorr) {
+                    const size_t p1 = cell_off + static_cast<size_t>(corr_idx_0);
+                    if (flag_rows[p1] == 0) {
+                        const float2 vt = data_rows[p1];
+                        const float wt = wgt_rows[wgt_off + static_cast<size_t>(corr_idx_0)];
+                        if (is_finite_vis(vt, wt)) {
+                            present1 = true;
+                            v1 = vt;
+                            w1 = wt;
+                        }
+                    }
+                }
+                if (corr_idx_1 >= 0 && corr_idx_1 < ncorr) {
+                    const size_t p2 = cell_off + static_cast<size_t>(corr_idx_1);
+                    if (flag_rows[p2] == 0) {
+                        const float2 vt = data_rows[p2];
+                        const float wt = wgt_rows[wgt_off + static_cast<size_t>(corr_idx_1)];
+                        if (is_finite_vis(vt, wt)) {
+                            present2 = true;
+                            v2 = vt;
+                            w2 = wt;
+                        }
+                    }
+                }
+
+                if (present1 && present2) {
+                    const double inv_sum = 1.0 / static_cast<double>(w1) + 1.0 / static_cast<double>(w2);
+                    wgt_out = (inv_sum > 0.0 && isfinite(inv_sum)) ? static_cast<float>(4.0 / inv_sum) : 0.0f;
+                    if (wgt_out > 0.0f) {
+                        if (corr_mode_id == 3) {
+                            vis_out = make_float2(0.5f * (v1.y - v2.y), -0.5f * (v1.x - v2.x));
+                        } else {
+                            vis_out = make_float2(0.5f * (v1.x - v2.x), 0.5f * (v1.y - v2.y));
+                        }
+                    }
                 }
             }
         }

@@ -807,6 +807,7 @@ def aggregate_observation_from_super_summaries(
     render_summary_plots: bool = False,
     summary_top_events_per_source: int = 5,
     continuum_dir: Optional[str] = None,
+    pol: Optional[str] = None,
 ) -> Table:    
     """
     Read per-scan cross-beam super summaries under obs_root,
@@ -816,6 +817,7 @@ def aggregate_observation_from_super_summaries(
     if kind not in ("variance", "boxcar"):
         raise ValueError("kind must be 'variance' or 'boxcar'")
 
+    pattern_was_explicit = pattern is not None
     if pattern is None:
         pattern = os.path.join(obs_root, "*", "candidates", f"*_{kind}_super_summary.vot")
     files = sorted(glob.glob(pattern, recursive=True))
@@ -1044,10 +1046,17 @@ def aggregate_observation_from_super_summaries(
             enrich_consolidated_h5_with_dynspecs,
         )
 
-        h5_search_dirs = [out_dir, os.path.join(obs_root, "candidates")]
-        for sub_cand in sorted(glob.glob(os.path.join(obs_root, "*", "candidates"))):
-            if os.path.isdir(sub_cand) and sub_cand not in h5_search_dirs:
-                h5_search_dirs.append(sub_cand)
+        if pattern_was_explicit:
+            h5_search_dirs = [out_dir]
+            for fp in files:
+                pdir = os.path.dirname(os.path.abspath(fp))
+                if os.path.isdir(pdir) and pdir not in h5_search_dirs:
+                    h5_search_dirs.append(pdir)
+        else:
+            h5_search_dirs = [out_dir, os.path.join(obs_root, "candidates")]
+            for sub_cand in sorted(glob.glob(os.path.join(obs_root, "*", "candidates"))):
+                if os.path.isdir(sub_cand) and sub_cand not in h5_search_dirs:
+                    h5_search_dirs.append(sub_cand)
         trial_h5s = [str(p) for p in discover_trial_h5_files(h5_search_dirs, method=kind)]
         if trial_h5s and len(out_tab) > 0:
             cons_h5_path = str(build_consolidated_h5_path(out_dir, method=kind, sbid=sbid, field=field))
@@ -1068,9 +1077,22 @@ def aggregate_observation_from_super_summaries(
                 out_tab["products_h5"] = products_h5_col
                 out_tab["h5_index"] = h5_index_col
                 try:
+                    eff_pol = str(pol).strip() if pol else "I"
+                    if not pol and "pol" in out_tab.colnames and len(out_tab) > 0:
+                        cand_pol = str(out_tab["pol"][0]).strip()
+                        if cand_pol:
+                            eff_pol = cand_pol
+                    ms_dirs_hint = []
+                    for h5_dir in h5_search_dirs:
+                        parent_dir = os.path.dirname(os.path.abspath(h5_dir))
+                        if os.path.isdir(parent_dir) and parent_dir != os.path.abspath(obs_root):
+                            if parent_dir not in ms_dirs_hint:
+                                ms_dirs_hint.append(parent_dir)
                     ds_summary = enrich_consolidated_h5_with_dynspecs(
                         cons_h5_path,
                         obs_root=obs_root,
+                        ms_dirs=ms_dirs_hint or None,
+                        pol=eff_pol,
                     )
                     logger.info(
                         "[ObsSuper] Dynamic spectrum enrichment [%s]: embedded=%d, skipped=%d, missing_ms=%d, failed=%d",

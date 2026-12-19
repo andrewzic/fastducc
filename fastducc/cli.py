@@ -91,6 +91,8 @@ def build_cli_aggregate_obs(argv: Sequence[str] | None = None) -> argparse.Names
                    help="Number of top-S/N candidate events per source to render summary PDFs for (default: 5)")
     p.add_argument("--continuum-dir", default=None,
                    help="Directory containing continuum FITS images for summary plot overlays (default: <obs-root>/continuum_images)")
+    p.add_argument("--pol", default=None,
+                   help="Polarisation for dynamic spectrum enrichment ('I', 'V', or correlation name; auto-inferred from candidates when omitted)")
     p.add_argument("-v", "--verbose", action="store_true", help="Enable verbose debug logging")
     return p.parse_args(argv)
 
@@ -104,6 +106,12 @@ def build_cli_periodicity(argv: Sequence[str] | None = None) -> argparse.Namespa
     p.add_argument("--msname", required=True, help="Path to Measurement Set")
     p.add_argument("--spw", type=int, default=0, help="SPW index (default: 0)")
     p.add_argument("--pol", type=int, default=0, help="Pol index in DATA (default: 0)")
+    p.add_argument("--corr-mode", choices=["average", "stokesI", "stokesV", "single"], default=None,
+                   help="Correlation collapse mode (overrides --pol when specified)")
+    p.add_argument("--basis", choices=["auto", "linear", "circular"], default="auto",
+                   help="Feed basis for stokesI/stokesV (default: auto)")
+    p.add_argument("--single-pol", default="XX",
+                   help="Single polarisation label when --corr-mode=single (default: XX)")
     p.add_argument("--data-col", default="DATA", help="MS data column (default: DATA)")
     p.add_argument("--chan-start", type=int, default=None)
     p.add_argument("--chan-end", type=int, default=None)
@@ -287,6 +295,7 @@ def run_aggregate_obs(argv: Sequence[str]) -> int:
         render_summary_plots=args.render_summary_plots,
         summary_top_events_per_source=args.summary_top_events_per_source,
         continuum_dir=args.continuum_dir,
+        pol=getattr(args, "pol", None),
     )
     return 0
 

@@ -595,6 +595,7 @@ def nms_snr_map_2d(
                     mu = np.nanmean(lc[valid_t])
                     best_sub_idx = int(np.nanargmax(np.abs(lc[valid_t] - mu)))
                     k = valid_indices[best_sub_idx]
+                    det["pol_sign"] = 1 if (float(lc[k]) - float(mu)) >= 0.0 else -1
                 elif time_tag_policy == "peak_flux":
                     best_sub_idx = int(np.nanargmax(lc[valid_t]))
                     k = valid_indices[best_sub_idx]
@@ -636,14 +637,18 @@ def nms_snr_maps_per_width(
     time_radius: int = 0,
     valid_mask: Optional[np.ndarray] = None,
     cube: Optional[np.ndarray] = None,   # (T, Ny, Nx)
+    detect_negative: bool = False,
 ) -> Dict[int, List[Dict[str, Any]]]:
     """
     Spatial (and optional temporal) NMS using compiled 2D max-filter for peaks.
+    When ``detect_negative=True``, thresholds and performs NMS on ``|SNR|`` while
+    recording ``signed_snr`` and ``pol_sign`` (``+1`` / ``-1``) in each detection.
     """
     dt = float(np.median(np.diff(times))) if len(times) > 1 else 1.0
     detections_by_width: Dict[int, List[Dict[str, Any]]] = {}
 
     zero_frames = np.all(cube == 0.0, axis=(1, 2)) if cube is not None else None
+    suppress_val = 0.0 if detect_negative else -np.inf
 
     for w, snr_w in snr_cubes.items():
         T_eff, Ny, Nx = snr_w.shape
@@ -659,8 +664,9 @@ def nms_snr_maps_per_width(
             occ_time = None
 
         for t0 in range(T_eff):
-            # copy slice
-            snr_slice = snr_w[t0].copy()
+            # copy signed slice before applying magnitude/masking
+            raw_slice = snr_w[t0].copy()
+            snr_slice = np.abs(raw_slice) if detect_negative else raw_slice.copy()
 
             # apply mask & threshold first
             if valid_mask is not None:
@@ -678,13 +684,12 @@ def nms_snr_maps_per_width(
 
             # local maxima
             local_max = maximum_filter(snr_slice, size=spatial_radius, mode='nearest')
-            #local_max = kernels._max_filter_2d(snr_slice, spatial_radius)
             peaks_mask = (snr_slice >= local_max) & np.isfinite(snr_slice)
             ys, xs = np.where(peaks_mask)
             if ys.size == 0:
                 continue
 
-            # sort by SNR descending
+            # sort by magnitude SNR descending
             snr_vals = snr_slice[ys, xs]
             order = np.argsort(snr_vals)[::-1]
             ys, xs, snr_vals = ys[order], xs[order], snr_vals[order]
@@ -718,20 +723,24 @@ def nms_snr_maps_per_width(
                     "time_center": float(time_center),
                     "duration": float(duration),
                 }
+                if detect_negative:
+                    s_signed = float(raw_slice[y, x])
+                    det["signed_snr"] = s_signed
+                    det["pol_sign"] = 1 if s_signed >= 0.0 else -1
 
                 if cube is not None and is_zero_flux_candidate(det, cube, zero_frames=zero_frames):
-                    snr_w[t0, y0:y1, x0:x1] = -np.inf
+                    snr_w[t0, y0:y1, x0:x1] = suppress_val
                     continue
 
                 detections.append(det)
 
                 # suppress neighborhood in current time
-                snr_w[t0, y0:y1, x0:x1] = -np.inf
+                snr_w[t0, y0:y1, x0:x1] = suppress_val
                 if occ_time is not None:
                     for dt_step in range(-time_radius, time_radius + 1):
                         t2 = t0 + dt_step
                         if 0 <= t2 < T_eff:
-                            snr_w[t2, y0:y1, x0:x1] = -np.inf
+                            snr_w[t2, y0:y1, x0:x1] = suppress_val
                             occ_time[t2][y0:y1, x0:x1] = False
 
         detections_by_width[w] = detections

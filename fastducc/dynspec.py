@@ -759,6 +759,17 @@ def extract_phased_dynamic_spectra_from_ms(
         else:
             pol_indices = [0]
             pol_factors = [1.0]
+    elif pol_req == "V":
+        if "XY" in lbl2idx and "YX" in lbl2idx:
+            pol_indices = [lbl2idx["XY"], lbl2idx["YX"]]
+            pol_factors = [-0.5j, 0.5j]
+        elif "RR" in lbl2idx and "LL" in lbl2idx:
+            pol_indices = [lbl2idx["RR"], lbl2idx["LL"]]
+            pol_factors = [0.5, -0.5]
+        else:
+            raise ValueError(
+                f"Cannot form Stokes V dynamic spectrum: XY/YX or RR/LL not found in MS correlations {corr_labels}"
+            )
     elif pol_req in lbl2idx:
         pol_indices = [lbl2idx[pol_req]]
         pol_factors = [1.0]
@@ -897,11 +908,16 @@ def extract_phased_dynamic_spectra_from_ms(
                 data_i = data_raw[:, :, p_idx].imag.astype(np.float32)
                 flags = flag_raw[:, :, p_idx]
             else:
-                # Combine dual/quad pols (e.g. Stokes I = (XX + YY) / 2)
+                # Combine dual pols (e.g. Stokes I = (XX + YY)/2 or Stokes V = (-i/2)*(XY - YX))
                 p0, p1 = pol_indices[0], pol_indices[1]
                 f0, f1 = pol_factors[0], pol_factors[1]
-                data_r = (f0 * data_raw[:, :, p0].real + f1 * data_raw[:, :, p1].real).astype(np.float32)
-                data_i = (f0 * data_raw[:, :, p0].imag + f1 * data_raw[:, :, p1].imag).astype(np.float32)
+                if isinstance(f0, complex) or isinstance(f1, complex):
+                    v_comb = f0 * data_raw[:, :, p0] + f1 * data_raw[:, :, p1]
+                    data_r = v_comb.real.astype(np.float32)
+                    data_i = v_comb.imag.astype(np.float32)
+                else:
+                    data_r = (f0 * data_raw[:, :, p0].real + f1 * data_raw[:, :, p1].real).astype(np.float32)
+                    data_i = (f0 * data_raw[:, :, p0].imag + f1 * data_raw[:, :, p1].imag).astype(np.float32)
                 flags = flag_raw[:, :, p0] | flag_raw[:, :, p1]
 
             # Apply minimum baseline UV-distance cut (matching main periodicity search)

@@ -87,8 +87,41 @@ def _collapse_correlations(
             w_two = 4.0 / (np.where(present1, 1.0 / w1, 0.0) + np.where(present2, 1.0 / w2, 0.0))
         w_one = np.where(present1 & (~present2), w1, 0.0) + np.where((~present1) & present2, w2, 0.0)
         wgt_2d = np.where(n_valid == 2, np.nan_to_num(w_two, nan=0.0, posinf=0.0, neginf=0.0), w_one)
+    elif corr_mode == 'stokesV':
+        have_linear = ('XY' in lbl2idx) and ('YX' in lbl2idx)
+        have_circular = ('RR' in lbl2idx) and ('LL' in lbl2idx)
+        use_linear = False
+        if basis == 'linear':
+            if not have_linear:
+                raise ValueError("basis='linear' requested for stokesV but XY/YX not found in MS correlations")
+            use_linear = True
+        elif basis == 'circular':
+            if not have_circular:
+                raise ValueError("basis='circular' requested for stokesV but RR/LL not found in MS correlations")
+        else:
+            if have_linear:
+                use_linear = True
+            elif not have_circular:
+                raise ValueError("Cannot form Stokes V: XY/YX or RR/LL not present in MS correlations")
+        i1, i2 = (lbl2idx['XY'], lbl2idx['YX']) if use_linear else (lbl2idx['RR'], lbl2idx['LL'])
+        v1, w1 = data[:, :, i1], wgt[:, :, i1]
+        v2, w2 = data[:, :, i2], wgt[:, :, i2]
+        both_valid = (w1 > 0.0) & (w2 > 0.0) & np.isfinite(w1) & np.isfinite(w2) & np.isfinite(v1) & np.isfinite(v2)
+        if use_linear:
+            # IAU linear convention: XY = U + iV, YX = U - iV => V = (-i / 2) * (XY - YX)
+            vis_v = (-0.5j) * (v1 - v2)
+        else:
+            # IAU circular convention: RR = I + V, LL = I - V => V = (1 / 2) * (RR - LL)
+            vis_v = 0.5 * (v1 - v2)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            w_two = 4.0 / (np.where(both_valid, 1.0 / w1, 0.0) + np.where(both_valid, 1.0 / w2, 0.0))
+        wgt_2d = np.where(both_valid, np.nan_to_num(w_two, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+        vis = np.where(wgt_2d > 0.0, np.nan_to_num(vis_v, nan=0.0), 0.0)
     else:
-        raise ValueError(f"Unknown corr_mode='{corr_mode}'. Use 'average', 'stokesI', or 'single'.")
+        raise ValueError(f"Unknown corr_mode='{corr_mode}'. Use 'average', 'stokesI', 'stokesV', or 'single'.")
+    target_is_single = (np.asarray(data).dtype == np.complex64)
+    vis = np.asarray(vis, dtype=np.complex64 if target_is_single else np.complex128)
+    wgt_2d = np.asarray(wgt_2d, dtype=np.float32 if target_is_single else np.float64)
     return vis, wgt_2d
 
 
@@ -97,8 +130,8 @@ def continuum_image(
     *,
     t_main: Any | None = None,
     data_column: str = 'DATA',
-    corr_mode: str = 'average',  # 'average' | 'stokesI' | 'single'
-    basis: str = 'auto',         # for stokesI: 'auto' | 'linear' | 'circular'
+    corr_mode: str = 'average',  # 'average' | 'stokesI' | 'stokesV' | 'single'
+    basis: str = 'auto',         # for stokesI/stokesV: 'auto' | 'linear' | 'circular'
     single_pol: str = 'XX',      # used when corr_mode='single'
     average_correlations: bool = True,
     corr_index: int | None = None,
@@ -121,6 +154,8 @@ def continuum_image(
     center_y: float = 0.0,
     allow_nshift: bool = True,
     double_precision_accumulation: bool = False,
+    exclude_autocorr: bool = True,
+    min_uv_distance_m: float = 0.0,
 ) -> np.ndarray:
     """
     Synthesize a full-observation continuum dirty image from a Measurement Set
@@ -146,6 +181,8 @@ def continuum_image(
         data = t_main.getcol(data_column)   # [nrow, nchan, ncorr]
         flags = t_main.getcol('FLAG')        # [nrow, nchan, ncorr]
         flag_row = t_main.getcol('FLAG_ROW') if 'FLAG_ROW' in colnames else None
+        ant1 = t_main.getcol('ANTENNA1') if (exclude_autocorr and 'ANTENNA1' in colnames) else None
+        ant2 = t_main.getcol('ANTENNA2') if (exclude_autocorr and 'ANTENNA2' in colnames) else None
 
         if use_weight_spectrum and 'WEIGHT_SPECTRUM' in colnames:
             wgt = t_main.getcol('WEIGHT_SPECTRUM')
@@ -160,6 +197,11 @@ def continuum_image(
     good = ~flags
     if flag_row is not None:
         good &= (~flag_row[:, None, None])
+    if ant1 is not None and ant2 is not None:
+        good &= (ant1 != ant2)[:, None, None]
+    if min_uv_distance_m > 0.0:
+        uv_dist = np.hypot(uvw[:, 0], uvw[:, 1])
+        good &= (uv_dist >= float(min_uv_distance_m))[:, None, None]
     wgt = np.where(good, wgt, 0.0)
 
     vis, wgt_2d = _collapse_correlations(
@@ -174,6 +216,10 @@ def continuum_image(
     wgt_max = float(np.max(wgt_2d)) if wgt_2d.size > 0 else 0.0
     if wgt_max > 0.0:
         wgt_2d = wgt_2d / wgt_max
+
+    vis = np.ascontiguousarray(vis)
+    wgt_dtype = np.float32 if vis.dtype == np.complex64 else np.float64
+    wgt_2d = np.ascontiguousarray(wgt_2d, dtype=wgt_dtype)
 
     dirty = ducc0.wgridder.vis2dirty(
         uvw=uvw,
@@ -268,8 +314,8 @@ def load_chunk_data(
     end_time_idx: int | None = None,
     chunk_times: np.ndarray | None = None,
     data_column: str = 'DATA',
-    corr_mode: str = 'average',  # 'average' | 'stokesI' | 'single'
-    basis: str = 'auto',         # for stokesI: 'auto' | 'linear' | 'circular'
+    corr_mode: str = 'average',  # 'average' | 'stokesI' | 'stokesV' | 'single'
+    basis: str = 'auto',         # for stokesI/stokesV: 'auto' | 'linear' | 'circular'
     single_pol: str = 'XX',      # used when corr_mode='single'
     average_correlations: bool = True,
     corr_index: int | None = None,

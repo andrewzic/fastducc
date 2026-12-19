@@ -323,6 +323,7 @@ def boxcar_search_and_nms_gpu(
     t_batch_size: int = 128,
     stride_fraction: float = 0.25,
     device_id: int = 0,
+    detect_negative: bool = False,
 ) -> Dict[int, List[Dict[str, Any]]]:
     """
     GPU-accelerated boxcar transient search + per-width spatial/temporal NMS
@@ -400,7 +401,7 @@ def boxcar_search_and_nms_gpu(
             if t_starts.size == 0 or t_starts[-1] != T_eff - 1:
                 t_starts = np.append(t_starts, T_eff - 1)
 
-            raw_hits: List[Tuple[int, int, int, float]] = []
+            raw_hits: List[Tuple[int, int, int, float, float]] = []
 
             for i0 in range(0, t_starts.size, t_blk):
                 t_sel = t_starts[i0 : i0 + t_blk]
@@ -446,13 +447,15 @@ def boxcar_search_and_nms_gpu(
                 snr_blk = cp.where(bad_mask, cp.float32(0.0), snr_blk)
                 del zero_frame_in_win, invalid_pix_in_win, bad_mask
 
+                score_blk = cp.abs(snr_blk) if detect_negative else snr_blk
+
                 # Fast-path: skip NMS & host copy if no pixel exceeds threshold
-                if not bool(cp.any(snr_blk >= thresh)):
-                    del snr_blk
+                if not bool(cp.any(score_blk >= thresh)):
+                    del score_blk, snr_blk
                     continue
 
                 # 2D spatial local-maximum pre-filter on GPU matching filters.nms_snr_maps_per_width
-                work = cp.where(snr_blk >= thresh, snr_blk, cp.float32(-np.inf))
+                work = cp.where(score_blk >= thresh, score_blk, cp.float32(-np.inf))
                 local_max = cnd.maximum_filter(work, size=(1, r_sp, r_sp), mode="nearest")
                 peaks_mask = (work >= local_max) & cp.isfinite(work)
                 del local_max
@@ -460,21 +463,23 @@ def boxcar_search_and_nms_gpu(
                 t_rel, ys, xs = cp.where(peaks_mask)
                 if t_rel.size > 0:
                     snrs = work[t_rel, ys, xs]
+                    raw_snrs = snr_blk[t_rel, ys, xs]
                     t_rel_h = cp.asnumpy(t_rel)
                     ys_h = cp.asnumpy(ys)
                     xs_h = cp.asnumpy(xs)
                     snrs_h = cp.asnumpy(snrs)
-                    for tr, y_i, x_i, s_v in zip(t_rel_h, ys_h, xs_h, snrs_h):
-                        raw_hits.append((int(t_sel[int(tr)]), int(y_i), int(x_i), float(s_v)))
-                del work, peaks_mask, snr_blk
+                    raw_snrs_h = cp.asnumpy(raw_snrs)
+                    for tr, y_i, x_i, s_v, s_raw in zip(t_rel_h, ys_h, xs_h, snrs_h, raw_snrs_h):
+                        raw_hits.append((int(t_sel[int(tr)]), int(y_i), int(x_i), float(s_v), float(s_raw)))
+                del work, peaks_mask, score_blk, snr_blk
 
             # Greedy spatial + temporal NMS on sparse host hits (exact match to filters.nms_snr_maps_per_width)
             dets_w: List[Dict[str, Any]] = []
             if raw_hits:
-                # Process chronologically (t0 ascending), descending SNR within each t0
+                # Process chronologically (t0 ascending), descending magnitude SNR within each t0
                 raw_hits.sort(key=lambda item: (item[0], -item[3]))
                 occ_time: Dict[int, np.ndarray] = {}
-                for t_hit, y, x, s_val in raw_hits:
+                for t_hit, y, x, s_val, s_raw in raw_hits:
                     # Check temporal + spatial occupancy
                     blocked = False
                     for dt_step in range(-r_t, r_t + 1):
@@ -493,7 +498,7 @@ def boxcar_search_and_nms_gpu(
                     center_idx = t_hit + (w // 2)
                     time_center = 0.5 * (time_start + time_end)
 
-                    dets_w.append({
+                    det_item: Dict[str, Any] = {
                         "y": int(y),
                         "x": int(x),
                         "snr": float(s_val),
@@ -506,7 +511,11 @@ def boxcar_search_and_nms_gpu(
                         "time_end": time_end,
                         "time_center": float(time_center),
                         "duration": float(duration),
-                    })
+                    }
+                    if detect_negative:
+                        det_item["signed_snr"] = float(s_raw)
+                        det_item["pol_sign"] = 1 if s_raw >= 0.0 else -1
+                    dets_w.append(det_item)
 
                     y0 = max(0, y - r_sp)
                     y1 = min(Ny, y + r_sp + 1)

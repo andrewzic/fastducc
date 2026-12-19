@@ -945,7 +945,36 @@ def _resolve_corr_spec(
             i1, i2 = (0, 3) if ncorr >= 4 else (0, 1)
         return 2, int(i1), int(i2)
 
-    raise ValueError(f"Unknown corr_mode='{corr_mode}'. Use 'average', 'stokesI', or 'single'.")
+    if mode == "stokesV":
+        if lbl2idx is not None:
+            have_linear = ("XY" in lbl2idx) and ("YX" in lbl2idx)
+            have_circular = ("RR" in lbl2idx) and ("LL" in lbl2idx)
+            use_linear = False
+            if basis == "linear":
+                if not have_linear:
+                    raise ValueError("basis='linear' requested for stokesV but XY/YX not found in MS correlations")
+                use_linear = True
+            elif basis == "circular":
+                if not have_circular:
+                    raise ValueError("basis='circular' requested for stokesV but RR/LL not found in MS correlations")
+            else:
+                if have_linear:
+                    use_linear = True
+                elif not have_circular:
+                    raise ValueError("Cannot form Stokes V: XY/YX or RR/LL not present in MS correlations")
+            if use_linear:
+                return 3, int(lbl2idx["XY"]), int(lbl2idx["YX"])
+            return 4, int(lbl2idx["RR"]), int(lbl2idx["LL"])
+        if ncorr < 2:
+            raise ValueError(f"Cannot form Stokes V with ncorr={ncorr} without dual/full correlations.")
+        if basis == "circular":
+            i1, i2 = (0, 3) if ncorr >= 4 else (0, 1)
+            return 4, int(i1), int(i2)
+        if ncorr < 4:
+            raise ValueError(f"Cannot form linear Stokes V with ncorr={ncorr}; XY/YX require full-Stokes correlations.")
+        return 3, 1, 2
+
+    raise ValueError(f"Unknown corr_mode='{corr_mode}'. Use 'average', 'stokesI', 'stokesV', or 'single'.")
 
 
 def _to_host_f64(arr: Any) -> np.ndarray:
@@ -1246,7 +1275,7 @@ def stage_ms_rows_cpu(
         with np.errstate(invalid="ignore", divide="ignore"):
             vis_flat = np.where(wsum > 0.0, vwsum / np.where(wsum > 0.0, wsum, 1.0), 0.0).astype(np.complex64)
         wgt_flat = wsum.astype(np.float32)
-    else:
+    elif mode_id == 2:
         v1 = clean_data[:, :, i0]
         v2 = clean_data[:, :, i1]
         w1 = clean_wgt[:, :, i0]
@@ -1271,6 +1300,26 @@ def stage_ms_rows_cpu(
         if np.any(only2):
             vis_flat[only2] = v2[only2]
             wgt_flat[only2] = w2[only2]
+    elif mode_id in (3, 4):
+        v1 = clean_data[:, :, i0]
+        v2 = clean_data[:, :, i1]
+        w1 = clean_wgt[:, :, i0]
+        w2 = clean_wgt[:, :, i1]
+        both = (w1 > 0.0) & (w2 > 0.0)
+        vis_flat = np.zeros((clean_data.shape[0], nchan), dtype=np.complex64)
+        wgt_flat = np.zeros((clean_data.shape[0], nchan), dtype=np.float32)
+        if np.any(both):
+            if mode_id == 3:
+                vis_flat[both] = ((-0.5j) * (v1[both] - v2[both])).astype(np.complex64)
+            else:
+                vis_flat[both] = (0.5 * (v1[both] - v2[both])).astype(np.complex64)
+            inv_sum = 1.0 / w1[both].astype(np.float64) + 1.0 / w2[both].astype(np.float64)
+            wgt_flat[both] = np.where(inv_sum > 0.0, 4.0 / inv_sum, 0.0).astype(np.float32)
+            bad_both = both & (wgt_flat <= 0.0)
+            if np.any(bad_both):
+                vis_flat[bad_both] = 0.0
+    else:
+        raise ValueError(f"Unsupported resolved corr_mode_id={mode_id}.")
 
     vis_3d[bl_arr, :, t_dst] = vis_flat
     wgt_3d[bl_arr, :, t_dst] = wgt_flat
