@@ -2786,7 +2786,10 @@ def _resolve_beam_ms_path(
                     search_dirs.append(dp)
     if obs_root:
         root = Path(obs_root)
-        for sub in (root / "native_combined", root):
+        env_sub = os.environ.get("NATIVE_OUT_SUBDIR", "").strip()
+        cand_subs = [root / env_sub] if env_sub else []
+        cand_subs.extend([root / "native_combined", root])
+        for sub in cand_subs:
             if sub.is_dir() and sub not in search_dirs:
                 search_dirs.append(sub)
 
