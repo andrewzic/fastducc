@@ -893,21 +893,14 @@ def _run_stage234_gpu(
             d_cos_buf = cp.empty((eff_slab_size, m_total), dtype=cp.complex64)
             d_sin_buf = cp.empty((eff_slab_size, m_total), dtype=cp.complex64)
 
+            # Do NOT apply static spatial deapodisation (1 / (C(l) * C(m))) to the
+            # NUFFT power cube before Stage 4 spatial background estimation: a
+            # time-independent spatial gain cancels in true per-pixel periodicity S/N,
+            # whereas multiplying the power cube by (1/C)^2 creates a steep corner
+            # power ramp (~2,670x at 1920x1920 corners) that biases sliding-box local
+            # background estimation and generates false corner/edge detections.
             d_cfu: Optional[Any] = None
             d_cfv: Optional[Any] = None
-            if str(raster_mode).strip().lower() in ("wgridder", "ducc_wgridder"):
-                from fastducc.gpu_raster import build_ducc_corfunc, eval_ducc_corfunc, select_ducc_kernel_params
-
-                kpar = select_ducc_kernel_params(epsilon=float(epsilon), do_wgridding=False)
-                cor_x, cor_wgt = build_ducc_corfunc(int(kpar["W"]), float(kpar["beta"]), float(kpar["e0"]))
-                cfu_h = eval_ducc_corfunc(
-                    np.arange(int(nx) // 2 + 1, dtype=np.float64) / float(grid_nu), cor_x, cor_wgt
-                ).astype(np.float32)
-                cfv_h = eval_ducc_corfunc(
-                    np.arange(int(ny) // 2 + 1, dtype=np.float64) / float(nv), cor_x, cor_wgt
-                ).astype(np.float32)
-                d_cfu = cp.asarray(cfu_h, dtype=cp.float32)
-                d_cfv = cp.asarray(cfv_h, dtype=cp.float32)
 
             for slab_off in range(0, int(nkeep), eff_slab_size):
                 b_slab = min(eff_slab_size, int(nkeep) - slab_off)
@@ -1225,22 +1218,9 @@ def _run_stage234_cpu(
     idx_y = np.concatenate([np.arange(nv - half_ny, nv), np.arange(0, ny - half_ny)]).astype(np.int64)
     idx_x = np.concatenate([np.arange(grid_nu - half_nx, grid_nu), np.arange(0, nx - half_nx)]).astype(np.int64)
 
+    # Keep NUFFT power cube un-deapodised so local spatial background estimation
+    # is not biased by the steep corner gain ramp of 1 / (C(l) * C(m)).
     deapod_2d_sq: Optional[np.ndarray] = None
-    if str(raster_mode).strip().lower() in ("wgridder", "ducc_wgridder"):
-        from fastducc.gpu_raster import build_ducc_corfunc, eval_ducc_corfunc, select_ducc_kernel_params
-
-        kpar = select_ducc_kernel_params(epsilon=float(epsilon), do_wgridding=False)
-        cor_x, cor_wgt = build_ducc_corfunc(int(kpar["W"]), float(kpar["beta"]), float(kpar["e0"]))
-        cfu_h = eval_ducc_corfunc(
-            np.arange(int(nx) // 2 + 1, dtype=np.float64) / float(grid_nu), cor_x, cor_wgt
-        ).astype(np.float32)
-        cfv_h = eval_ducc_corfunc(
-            np.arange(int(ny) // 2 + 1, dtype=np.float64) / float(nv), cor_x, cor_wgt
-        ).astype(np.float32)
-        dx_abs = np.abs(np.arange(int(nx), dtype=np.int64) - half_nx)
-        dy_abs = np.abs(np.arange(int(ny), dtype=np.int64) - half_ny)
-        deapod_2d = cfv_h[dy_abs][:, None] * cfu_h[dx_abs][None, :]
-        deapod_2d_sq = (deapod_2d * deapod_2d).astype(np.float32)
 
     os.makedirs(scratch_dir, exist_ok=True)
     power_mmap_path = os.path.join(
