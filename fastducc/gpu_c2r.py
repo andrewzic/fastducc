@@ -80,7 +80,7 @@ def compute_deapod_vectors(
     *,
     raster_mode: str = "wgridder",
     epsilon: float = 1e-5,
-    do_wgridding: bool = False,
+    do_wgridding: bool = True,
     sigma_min: float = 1.1,
     sigma_max: float = 2.6,
     supp: Optional[int] = None,

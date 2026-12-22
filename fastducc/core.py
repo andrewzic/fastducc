@@ -188,7 +188,7 @@ def finalise_welford_parallel(
         npix_x=cfg.npix_x, npix_y=cfg.npix_y,
         ra0_rad=cfg.ra0_rad, dec0_rad=cfg.dec0_rad,
         pixscale_rad=cfg.pix_rad,
-        ra_sign=-1, dec_sign=-1, radesys="ICRS", equinox=None
+        ra_sign=-1, dec_sign=1, radesys="ICRS", equinox=None
     )
     hdr = wcs_full.to_header()
     hdr["BUNIT"]  = "std"
@@ -253,7 +253,7 @@ def finalise_welford_parallel(
                     msname=cfg.msname, final_detections=var_nms,
                     npix_x=cfg.npix_x, npix_y=cfg.npix_y,
                     pixsize_x=cfg.pix_rad, pixsize_y=cfg.pix_rad,
-                    flip_u=True, flip_v=True, field_name=None
+                    flip_u=True, flip_v=False, field_name=None
                 )
                 for cand in annotated_var:
                     cand["scan_id"] = sid
@@ -297,7 +297,7 @@ def finalise_welford_parallel(
                 msname=cfg.msname, final_detections=var_nms,
                 npix_x=cfg.npix_x, npix_y=cfg.npix_y,
                 pixsize_x=cfg.pix_rad, pixsize_y=cfg.pix_rad,
-                flip_u=True, flip_v=True, field_name=None
+                flip_u=True, flip_v=False, field_name=None
             )
             for cand in annotated_var:
                 cand["dm"] = dm_val
@@ -331,7 +331,7 @@ def finalise_welford_parallel(
                         center_policy="right", cmap="viridis", dpi=180,
                         npix_x=cfg.npix_x, npix_y=cfg.npix_y,
                         ra0_rad=cfg.ra0_rad, dec0_rad=cfg.dec0_rad,
-                        pix_rad=cfg.pix_rad, ra_sign=-1, dec_sign=-1, radesys="ICRS", equinox=None,
+                        pix_rad=cfg.pix_rad, ra_sign=-1, dec_sign=1, radesys="ICRS", equinox=None,
                         std_map=std_map_full, use_std_images=True,
                         continuum_dir=cfg.continuum_dir,
                         method="variance",
@@ -346,7 +346,7 @@ def finalise_welford_parallel(
                         out_prefix=f"{var_root}_cand_{srcname}_{i:03d}_snip",
                         pixscale_rad=cfg.pix_rad,
                         ra_rad=float(cand["ra_rad"]), dec_rad=float(cand["dec_rad"]),
-                        ra_sign=-1, dec_sign=-1, cmap="viridis", gif_fps=1, dpi=180
+                        ra_sign=-1, dec_sign=1, cmap="viridis", gif_fps=1, dpi=180
                     )
 
             if getattr(cfg, "product_format", "hdf5") == "hdf5":
@@ -407,7 +407,7 @@ def _build_cfg_wcs_full(cfg: Config):
         dec0_rad=cfg.dec0_rad,
         pixscale_rad=cfg.pix_rad,
         ra_sign=-1,
-        dec_sign=-1,
+        dec_sign=1,
         radesys="ICRS",
         equinox=None,
     )
@@ -798,7 +798,7 @@ def _export_variance_chunk_products(
                     npix_x=cfg.npix_x, npix_y=cfg.npix_y,
                     ra0_rad=cfg.ra0_rad, dec0_rad=cfg.dec0_rad,
                     pix_rad=cfg.pix_rad,
-                    ra_sign=-1, dec_sign=-1, radesys="ICRS", equinox=None,
+                    ra_sign=-1, dec_sign=1, radesys="ICRS", equinox=None,
                     std_map=std_map_partial, use_std_images=True,
                     continuum_dir=cfg.continuum_dir,
                     method="variance",
@@ -816,7 +816,7 @@ def _export_variance_chunk_products(
                 out_prefix=f"{var_root}_cand_{srcname}_{i:03d}_snip",
                 pixscale_rad=cfg.pix_rad,
                 ra_rad=float(cand["ra_rad"]), dec_rad=float(cand["dec_rad"]),
-                ra_sign=-1, dec_sign=-1, cmap="viridis", gif_fps=1, dpi=180
+                ra_sign=-1, dec_sign=1, cmap="viridis", gif_fps=1, dpi=180
             )
 
 
@@ -956,7 +956,7 @@ def _export_boxcar_chunk_products(
                     npix_x=cfg.npix_x, npix_y=cfg.npix_y,
                     ra0_rad=cfg.ra0_rad, dec0_rad=cfg.dec0_rad,
                     pix_rad=cfg.pix_rad,
-                    ra_sign=-1, dec_sign=-1, radesys="ICRS", equinox=None,
+                    ra_sign=-1, dec_sign=1, radesys="ICRS", equinox=None,
                     std_map=None, use_std_images=False,
                     continuum_dir=cfg.continuum_dir,
                     method="boxcar",
@@ -977,7 +977,7 @@ def _export_boxcar_chunk_products(
                     out_prefix=f"{box_root}_cand_{srcname}_w{w}_{i:03d}_snip",
                     pixscale_rad=cfg.pix_rad,
                     ra_rad=float(cand["ra_rad"]), dec_rad=float(cand["dec_rad"]),
-                    ra_sign=-1, dec_sign=-1, cmap="viridis", gif_fps=6, dpi=180
+                    ra_sign=-1, dec_sign=1, cmap="viridis", gif_fps=6, dpi=180
                 )
         else:
             logger.warning(f"Candidate {srcname} has time_center={cand['time_center']} outside of chunk times [{times[0]}, {times[-1]}], skipping lightcurve and snippet products.")
@@ -1087,7 +1087,7 @@ def _process_variance_chunk_dm(
                     msname=cfg.msname, final_detections=var_nms,
                     npix_x=cfg.npix_x, npix_y=cfg.npix_y,
                     pixsize_x=cfg.pix_rad, pixsize_y=cfg.pix_rad,
-                    flip_u=True, flip_v=True, field_name=None
+                    flip_u=True, flip_v=False, field_name=None
                 )
                 for cand in annotated_var:
                     cand["scan_id"] = scan_id_str
@@ -1236,7 +1236,7 @@ def _process_boxcar_chunk_dm(
                 msname=cfg.msname, final_detections=final_dets,
                 npix_x=cfg.npix_x, npix_y=cfg.npix_y,
                 pixsize_x=cfg.pix_rad, pixsize_y=cfg.pix_rad,
-                flip_u=True, flip_v=True, field_name=None
+                flip_u=True, flip_v=False, field_name=None
             )
             for cand in annotated:
                 cand["scan_id"] = scan_id_str

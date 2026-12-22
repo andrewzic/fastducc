@@ -57,7 +57,7 @@ def main():
     _wcs = ducc0._build_fullframe_wcs(npix_x=args.npix_x, npix_y=args.npix_y,
                                      ra0_rad=ra0_rad, dec0_rad=dec0_rad,
                                      pixscale_rad=pix_rad,
-                                     ra_sign=-1, dec_sign=-1, radesys="ICRS", equinox=2000.0)
+                                     ra_sign=-1, dec_sign=1, radesys="ICRS", equinox=2000.0)
     
     fits.writeto(
         "./ducc.image_TNN.fits",

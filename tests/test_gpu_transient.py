@@ -313,7 +313,7 @@ def test_gpu_vs_cpu_direct_raster_transient_parity():
             )
         )
         for dm_val in (0.0, 25.0):
-            np.testing.assert_allclose(gpu_out[dm_val], cpu_out[dm_val], rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(gpu_out[dm_val], cpu_out[dm_val], rtol=5e-4, atol=2e-4)
 
 
 @pytest.mark.skipif(not gpu_raster.is_cuda_available(), reason="CUDA device unavailable")

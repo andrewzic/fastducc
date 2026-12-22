@@ -172,7 +172,7 @@ def _analytical_reference_raster(
                 w_f32 = np.float32(sum_w)
 
                 u_m = float(uvw_3d[bl, 0, t_uvw])
-                v_m = float(uvw_3d[bl, 1, t_uvw])
+                v_m = -float(uvw_3d[bl, 1, t_uvw])  # flip_v=True default (North-up)
                 u_f = (u_m * (f_sub / C_LIGHT)) / du
                 v_f = (v_m * (f_sub / C_LIGHT)) / dv
 

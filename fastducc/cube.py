@@ -185,7 +185,7 @@ def compute_cubelet_geometry(
     default_npix_x: int,
     default_npix_y: int,
     ra_sign: int = -1,
-    dec_sign: int = -1,
+    dec_sign: int = 1,
 ) -> Dict[str, Any]:
     """Calculate grid dimensions, full WCS, bounding box, and cutout bounds for cubelet imaging."""
     pix_rad = pixsize_arcsec / 206265.0
@@ -543,7 +543,7 @@ def process_chunk_task(
     nthreads: int = 0,
     verbosity: int = 0,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     sigma_min: float = 1.1,
@@ -715,7 +715,7 @@ def grid_chunk_to_zarr_task(
     nthreads: int = 0,
     verbosity: int = 0,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     sigma_min: float = 1.1,
@@ -1000,7 +1000,7 @@ def grid_ms_to_zarr(
     nthreads: int = 0,
     verbosity: int = 0,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     sigma_min: float = 1.1,
@@ -1072,9 +1072,9 @@ def grid_ms_to_zarr(
         do_wgridding = cfg.do_wgridding if hasattr(cfg, "do_wgridding") else do_wgridding
         nthreads = cfg.nthreads or nthreads
         verbosity = cfg.verbosity or verbosity
-        flip_u = cfg.flip_u or flip_u
-        flip_v = cfg.flip_v or flip_v
-        flip_w = cfg.flip_w or flip_w
+        flip_u = cfg.flip_u if hasattr(cfg, "flip_u") else flip_u
+        flip_v = cfg.flip_v if hasattr(cfg, "flip_v") else flip_v
+        flip_w = cfg.flip_w if hasattr(cfg, "flip_w") else flip_w
         divide_by_n = cfg.divide_by_n if hasattr(cfg, "divide_by_n") else divide_by_n
         sigma_min = cfg.sigma_min or sigma_min
         sigma_max = cfg.sigma_max or sigma_max
@@ -1576,13 +1576,13 @@ def make_dirty_cube(
     data_column: str = "DATA",
     field_name: Optional[str] = None,
     ra_sign: int = -1,
-    dec_sign: int = -1,
+    dec_sign: int = 1,
     epsilon: float = 1e-6,
     do_wgridding: bool = True,
     nthreads: int = 0,
     verbosity: int = 0,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     sigma_min: float = 1.1,

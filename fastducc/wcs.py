@@ -17,25 +17,27 @@ from fastducc import ms_utils
 def arcsec_to_rad(x: float) -> float:
     return x * math.pi / (180.0 * 3600.0)
 
-def lm_from_xy(x: int, y: int,
+def lm_from_xy(x: float, y: float,
                npix_x: int, npix_y: int,
                pixsize_x: float, pixsize_y: float,
                flip_u: bool = False, flip_v: bool = False) -> Tuple[float, float]:
     """
     Map image pixel (x,y) to direction cosines (l,m).
     Pixel scales must be in radians/pixel (as used in ducc0.wgridder).
+    Phase center (l=0, m=0) sits at 0-based pixel (npix_x // 2, npix_y // 2),
+    matching ducc0.wgridder, fftshift/c2r, and WSClean (CRPIX = N // 2 + 1).
     """
-    xc = (npix_x - 1) / 2.0
-    yc = (npix_y - 1) / 2.0
-    l = (x - xc) * pixsize_x
-    m = (y - yc) * pixsize_y
+    xc = float(npix_x // 2)
+    yc = float(npix_y // 2)
+    l = (float(x) - xc) * pixsize_x
+    m = (float(y) - yc) * pixsize_y
     if flip_u: l = -l
     if flip_v: m = -m
     return float(l), float(m)
 
 def radec_from_lm(l: float, m: float, ra0_rad: float, dec0_rad: float) -> Tuple[float, float]:
     """
-    Invert gnomonic (TAN) projection: (l,m) -> (RA,Dec) in radians.
+    Invert orthographic (SIN) projection: (l,m) -> (RA,Dec) in radians.
     """
     # Guard against numerical issues at the edge of the unit disk
     lm2 = l*l + m*m
@@ -90,8 +92,10 @@ def annotate_candidates_with_sky_coords(
     ra0_rad, dec0_rad, used_field = ms_utils.get_phase_center(msname, field_name) 
     out = []
     for det in final_detections:
-        x = int(det["x"])
-        y = int(det["y"])
+        x_val = det.get("x_sub", det["x"])
+        y_val = det.get("y_sub", det["y"])
+        x = float(x_val) if x_val is not None and np.isfinite(float(x_val)) else float(det["x"])
+        y = float(y_val) if y_val is not None and np.isfinite(float(y_val)) else float(det["y"])
         l, m = lm_from_xy(x, y, npix_x, npix_y, pixsize_x, pixsize_y, flip_u, flip_v)
         ra, dec = radec_from_lm(l, m, ra0_rad, dec0_rad)
         ra_hms, dec_dms = rad_to_hmsdms(ra, dec)
@@ -148,13 +152,13 @@ def _build_tan_wcs_for_snippet(spatial_size: int,
     
     w = WCS(naxis=2)
 
-    crpix_x = (spatial_size + 1) / 2.0
-    crpix_y = (spatial_size + 1) / 2.0
+    crpix_x = float(spatial_size // 2 + 1)
+    crpix_y = float(spatial_size // 2 + 1)
     w.wcs.crpix = [crpix_x, crpix_y]
 
     # Reference world coordinates in degrees
     w.wcs.crval = [math.degrees(ra_rad), math.degrees(dec_rad)]
-    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.ctype = ["RA---SIN", "DEC--SIN"]
     w.wcs.cunit = ["deg", "deg"]
     
     sc_deg = math.degrees(pixscale_rad)
@@ -192,8 +196,8 @@ def _build_fullframe_wcs(npix_x: int, npix_y: int,
         radesys=radesys,
         equinox=equinox
     )
-    # Overwrite CRPIX to be the full-frame center (FITS is 1-based)
-    wcs_full.wcs.crpix = [(npix_x + 1) / 2.0, (npix_y + 1) / 2.0]
+    # Overwrite CRPIX to be the full-frame FFT phase center (FITS is 1-based: N // 2 + 1)
+    wcs_full.wcs.crpix = [float(npix_x // 2 + 1), float(npix_y // 2 + 1)]
     return wcs_full
 
 

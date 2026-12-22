@@ -150,7 +150,7 @@ def compute_raster_grid_geometry(
     nv: Optional[int] = None,
     mode: str = "nearest",
     epsilon: float = 1e-5,
-    do_wgridding: bool = False,
+    do_wgridding: bool = True,
     sigma_min: float = 1.1,
     sigma_max: float = 2.6,
     oversample: Optional[bool] = None,
@@ -678,7 +678,7 @@ def get_ducc_available_kernels(
 
 def select_ducc_kernel_params(
     epsilon: float = 1e-5,
-    do_wgridding: bool = False,
+    do_wgridding: bool = True,
     sigma_min: float = 1.1,
     sigma_max: float = 2.6,
     supp: Optional[int] = None,
@@ -833,7 +833,7 @@ def compute_ducc_w_params(
     center_y: float = 0.0,
     allow_nshift: bool = True,
     apply_w_phase: bool = True,
-    do_wgridding: bool = False,
+    do_wgridding: bool = True,
 ) -> Dict[str, float]:
     """
     Port of ``Wgridder::getNuNv`` field-of-view $(l, m, n - 1)$ extrema and
@@ -1935,8 +1935,8 @@ if HAS_NUMBA:
                             out_re, out_im, out_w, ku_buf, kv_buf,
                         )
                     else:
-                        u_f = (u_m_t * mean_freq_over_c) / du
-                        v_f = (v_m_t * mean_freq_over_c) / dv
+                        u_f = ((u_m_t * su) * mean_freq_over_c) / du
+                        v_f = ((v_m_t * sv) * mean_freq_over_c) / dv
                         if not (math.isfinite(u_f) and math.isfinite(v_f)) or abs(u_f) > 1.0e15 or abs(v_f) > 1.0e15:
                             continue
                         _splat_sample_numba(
@@ -2008,8 +2008,8 @@ if HAS_NUMBA:
                                 out_re, out_im, out_w, ku_buf, kv_buf,
                             )
                         else:
-                            u_f = (u_m * freq_over_c) / du
-                            v_f = (v_m * freq_over_c) / dv
+                            u_f = ((u_m * su) * freq_over_c) / du
+                            v_f = ((v_m * sv) * freq_over_c) / dv
                             if not (math.isfinite(u_f) and math.isfinite(v_f)) or abs(u_f) > 1.0e15 or abs(v_f) > 1.0e15:
                                 continue
                             _splat_sample_numba(
@@ -2203,8 +2203,8 @@ def _dedisperse_and_rasterise_numpy(
     u_lam_all = (u_m_sub * su) * freq_over_c
     v_lam_all = (v_m_sub * sv) * freq_over_c
     w_lam_all = (w_m_sub * sw) * freq_over_c
-    u_f = (u_m_sub * freq_over_c) / du
-    v_f = (v_m_sub * freq_over_c) / dv
+    u_f = u_lam_all / du
+    v_f = v_lam_all / dv
 
     if mode_id == 2:
         valid = (
@@ -2785,26 +2785,32 @@ def _dedisperse_and_wgridder_3d_gpu(
     divide_by_n: bool,
     use_snapshot_norm: bool,
     uv_threshold: float,
+    return_dirty: bool = False,
+    d_cfu: Optional[Any] = None,
+    d_cfv: Optional[Any] = None,
 ) -> Any:
     """
-    Full 3D DUCC w-stacking CUDA implementation matching ``ducc0.wgridder.vis2grid(..., do_wgridding=True)``
-    to ``< 1e-6`` relative error.
+    Batched DUCC w-gridding CUDA implementation matching
+    ``ducc0.wgridder.vis2grid(..., do_wgridding=True)`` (and ``vis2dirty`` when
+    ``return_dirty=True``) to ``< 1e-5`` relative error without Python per-timestamp
+    or per-channel loops.
     """
     nbl, nchan, nt_in = (int(d_vis.shape[0]), int(d_vis.shape[1]), int(d_vis.shape[2]))
     nsub_eff = int(len(sub_freqs_host))
-    out_shape = (m_val, eff_nt_out) if return_sparse else (eff_nt_out, eff_nv, u_half)
-    d_out = cp.zeros(out_shape, dtype=cp.complex64)
-    if eff_nt_out == 0 or nbl == 0 or nchan == 0 or (return_sparse and m_val == 0):
+    if return_dirty:
+        d_out = cp.zeros((eff_nt_out, int(npix_y), int(npix_x)), dtype=cp.float32)
+    else:
+        out_shape = (m_val, eff_nt_out) if return_sparse else (eff_nt_out, eff_nv, u_half)
+        d_out = cp.zeros(out_shape, dtype=cp.complex64)
+    if eff_nt_out == 0 or nbl == 0 or nchan == 0 or ((not return_dirty) and return_sparse and m_val == 0):
         return d_out
 
     mod = _get_module()
-    splat_3d_kernel = mod.get_function("ducc_wgridder_3d_plane_splat_kernel")
-    wscreen_kernel = mod.get_function("ducc_wscreen_accumulate_kernel")
-    wcorr_kernel = mod.get_function("ducc_apply_w_corrections_rgrid_kernel")
-    fft_to_fht_kernel = mod.get_function("ducc_fft_to_fht_kernel")
-    dilate_v_kernel = mod.get_function("ducc_fresnel_dilate_v_kernel")
-    dilate_u_kernel = mod.get_function("ducc_fresnel_dilate_u_and_mask_kernel")
-    fht_to_hp_kernel = mod.get_function("ducc_fht_to_halfplane_kernel")
+    meta_kernel = mod.get_function("compute_w3d_batch_meta_kernel")
+    splat_batch_kernel = mod.get_function("dedisperse_and_wgridder_3d_batch_splat_kernel")
+    wscreen_corr_kernel = mod.get_function("ducc_wscreen_and_corr_batch_kernel")
+    dilate_v_batch_kernel = mod.get_function("ducc_fresnel_dilate_v_batch_kernel")
+    extract_hp_batch_kernel = mod.get_function("ducc_extract_hp_batch_kernel")
 
     cor_x_host, cor_wgtpsi_host = build_ducc_corfunc(supp, beta_param, e0)
     d_cor_x = cp.asarray(cor_x_host, dtype=cp.float64)
@@ -2817,20 +2823,67 @@ def _dedisperse_and_wgridder_3d_gpu(
     lmax = abs(lshift) + 0.5 * float(npix_x) * pixsize_x
     mmax = abs(mshift) + 0.5 * float(npix_y) * pixsize_y
 
+    d_sub_offsets = cp.asarray(sub_offsets_host, dtype=cp.int32)
     d_sub_freqs = cp.asarray(sub_freqs_host, dtype=cp.float64)
-    d_freq_over_c = d_sub_freqs / C_LIGHT
-    sw = -1.0 if flip_w else 1.0
+    d_sub_delays = cp.asarray(sub_delays_host, dtype=cp.int32)
 
-    raw_valid_host = cp.asnumpy(d_raw_valid)
-    dedisp_valid_host = cp.asnumpy(d_dedisp_valid)
-    req_chans = min(min_valid_channels, nchan) if min_valid_channels > 0 else 1
-    is_collapsed = collapse_channels and (nsub_eff == 1)
+    # 1. Compute per-snapshot wmax, n_valid, and |w_lam| extrema across the full chunk in one launch
+    d_wmax = cp.empty(eff_nt_out, dtype=cp.float32)
+    d_nvalid = cp.empty(eff_nt_out, dtype=cp.int32)
+    d_wmin_abs = cp.empty(eff_nt_out, dtype=cp.float64)
+    d_wmax_abs = cp.empty(eff_nt_out, dtype=cp.float64)
+    meta_kernel(
+        (eff_nt_out, 1, 1),
+        (256, 1, 1),
+        (
+            d_vis,
+            d_wgt,
+            d_uvw,
+            d_delays,
+            d_sub_offsets,
+            d_sub_freqs,
+            d_sub_delays,
+            d_raw_valid,
+            d_dedisp_valid,
+            d_wmax,
+            d_nvalid,
+            d_wmin_abs,
+            d_wmax_abs,
+            np.int32(0),
+            np.int32(eff_nt_out),
+            np.int32(nbl),
+            np.int32(nchan),
+            np.int32(nsub_eff),
+            np.int32(nt_in),
+            np.float64(min_uv),
+            np.int32(min_valid_channels),
+            np.int32(1 if collapse_channels else 0),
+            np.int32(1 if exact_uvw else 0),
+            np.int32(1 if flip_w else 0),
+        ),
+    )
 
-    d_plane_grid = cp.zeros((eff_grid_nu, eff_nv), dtype=cp.complex64)
-    d_rgrid = cp.zeros((eff_grid_nu, eff_nv), dtype=cp.float32)
-    d_fht = cp.zeros((eff_grid_nu, eff_nv), dtype=cp.float32)
-    d_seed = cp.zeros((eff_grid_nu, eff_nv), dtype=cp.uint8)
-    d_tmp_mask = cp.zeros((eff_grid_nu, eff_nv), dtype=cp.uint8)
+    wmax_host = cp.asnumpy(d_wmax)
+    nvalid_host = cp.asnumpy(d_nvalid)
+    wmin_host = cp.asnumpy(d_wmin_abs)
+    wmax_abs_host = cp.asnumpy(d_wmax_abs)
+
+    # Size batch_nt dynamically from available VRAM (~25% free VRAM capped at 2.0 GB)
+    valid_snaps = (wmax_host > 0.0) & (nvalid_host > 0) & (wmax_abs_host >= 0.0)
+    if not np.any(valid_snaps):
+        return d_out
+
+    # Estimate typical nplanes from global chunk w-span for buffer sizing
+    global_w_span = float(np.max(wmax_abs_host[valid_snaps]) - np.min(wmin_host[valid_snaps]))
+    est_nplanes = max(int(supp), int(global_w_span / dw + supp) + 1)
+    plane_bytes = int(eff_grid_nu) * int(eff_nv) * 8
+    per_snap_bytes = max(1, (est_nplanes * 2 + 2) * plane_bytes)
+    try:
+        free_vram, _ = cp.cuda.Device().mem_info
+        vram_budget = min(2 * 1024**3, max(256 * 1024**2, int(free_vram * 0.25)))
+    except Exception:
+        vram_budget = 1024**3
+    max_batch_nt = max(1, min(64, int(eff_nt_out), int(vram_budget // per_snap_bytes)))
 
     gx_splat = _ceil_div(nsub_eff, 32)
     gy_splat = min(_MAX_GRID_Y, _ceil_div(nbl, 8))
@@ -2838,145 +2891,126 @@ def _dedisperse_and_wgridder_3d_gpu(
     gy_grid = _ceil_div(eff_grid_nu, 8)
     gx_hp = _ceil_div(u_half, 32)
     gy_hp = _ceil_div(eff_nv, 8)
+
     d_uv_to_m_ptr: Any = d_uv_to_m if d_uv_to_m is not None else 0
     sparse_flag = np.int32(1 if return_sparse else 0)
+    d_cfu_ptr: Any = d_cfu if d_cfu is not None else 0
+    d_cfv_ptr: Any = d_cfv if d_cfv is not None else 0
 
-    delays_cpu = cp.asnumpy(d_delays)
-    d_vis_sub = cp.zeros((nbl, nsub_eff), dtype=cp.complex64)
-    d_wgt_sub = cp.zeros((nbl, nsub_eff), dtype=cp.float32)
-    d_uvw_sub = cp.zeros((nbl, nsub_eff, 3), dtype=cp.float64)
+    # Reusable per-batch buffers (allocated/grown on demand)
+    d_plane_buf = None
+    d_rgrid_buf = None
+    d_seed_buf = None
+    d_tmp_mask_buf = None
 
-    if min_uv > 0.0:
-        d_uv_ok = (
-            cp.isfinite(d_uvw[:, 0, :])
-            & cp.isfinite(d_uvw[:, 1, :])
-            & (cp.hypot(d_uvw[:, 0, :], d_uvw[:, 1, :]) >= min_uv)
-        )
-    else:
-        d_uv_ok = None
-
-    for t in range(eff_nt_out):
-        if collapse_channels:
-            if raw_valid_host[t] < req_chans or dedisp_valid_host[t] < 1:
-                continue
-        else:
-            if dedisp_valid_host[t] < req_chans:
-                continue
-
-        d_vis_sub.fill(0)
-        d_wgt_sub.fill(0)
-        for s in range(nsub_eff):
-            c0 = int(sub_offsets_host[s])
-            c1 = int(sub_offsets_host[s + 1])
-            sum_vw = cp.zeros(nbl, dtype=cp.complex128)
-            sum_w = cp.zeros(nbl, dtype=cp.float64)
-            for c in range(c0, c1):
-                t_src = t + int(delays_cpu[c])
-                if 0 <= t_src < nt_in:
-                    vc = d_vis[:, c, t_src]
-                    wc = d_wgt[:, c, t_src]
-                    ok = (wc > 0.0) & cp.isfinite(wc) & cp.isfinite(vc.real) & cp.isfinite(vc.imag)
-                    if d_uv_ok is not None:
-                        ok = ok & d_uv_ok[:, t_src]
-                    wc_eff = cp.where(ok, wc, cp.float32(0.0)).astype(cp.float64)
-                    vc_eff = cp.where(ok, vc, cp.complex64(0.0 + 0.0j)).astype(cp.complex128)
-                    sum_w += wc_eff
-                    sum_vw += vc_eff * wc_eff
-            pos = sum_w > 0.0
-            d_wgt_sub[:, s] = sum_w.astype(cp.float32)
-            d_vis_sub[:, s] = cp.where(pos, sum_vw / cp.where(pos, sum_w, 1.0), 0.0).astype(cp.complex64)
-            if (not is_collapsed) and exact_uvw:
-                ts = min(max(0, t + int(sub_delays_host[s])), nt_in - 1)
-            else:
-                ts = t
-            d_uvw_sub[:, s, :] = d_uvw[:, :, ts]
-
-        wmax = float(cp.max(d_wgt_sub).item())
-        if wmax <= 0.0:
-            continue
-        d_wgt_norm = (d_wgt_sub / np.float32(wmax)).astype(cp.float32)
-        n_valid = int(cp.count_nonzero(d_wgt_norm > 0.0).item())
-        if n_valid == 0:
+    for t0 in range(0, eff_nt_out, max_batch_nt):
+        b_nt = min(max_batch_nt, eff_nt_out - t0)
+        b_valid = valid_snaps[t0 : t0 + b_nt]
+        if not np.any(b_valid):
             continue
 
-        d_active_mask = (d_wgt_norm > 0.0) & ((d_vis_sub.real != 0.0) | (d_vis_sub.imag != 0.0))
-        if not bool(cp.any(d_active_mask).item()):
-            continue
-
-        d_w_lam_abs = cp.abs((d_uvw_sub[:, :, 2] * sw) * d_freq_over_c[None, :])[d_active_mask]
-        wmin_d = float(cp.min(d_w_lam_abs).item())
-        wmax_d = float(cp.max(d_w_lam_abs).item())
-        nplanes = int((wmax_d - wmin_d) / dw + supp)
+        wmin_d = float(np.min(wmin_host[t0 : t0 + b_nt][b_valid]))
+        wmax_d = float(np.max(wmax_abs_host[t0 : t0 + b_nt][b_valid]))
+        nplanes = max(int(supp), int((wmax_d - wmin_d) / dw + supp))
         wmin = (wmin_d + wmax_d) * 0.5 - 0.5 * (nplanes - 1) * dw
         wshift = dw - (0.5 * supp * dw) - wmin
 
-        d_rgrid.fill(0.0)
-        d_seed.fill(0)
+        req_plane_elems = b_nt * nplanes * eff_grid_nu * eff_nv
+        if d_plane_buf is None or d_plane_buf.size < req_plane_elems:
+            d_plane_buf = cp.empty(req_plane_elems, dtype=cp.complex64)
+        d_plane_grid = d_plane_buf[:req_plane_elems].reshape((b_nt, nplanes, eff_grid_nu, eff_nv))
+        d_plane_grid.fill(0)
 
-        for p0 in range(nplanes):
-            w0 = wmin + p0 * dw
-            d_plane_grid.fill(0.0)
-            splat_3d_kernel(
-                (gx_splat, gy_splat, 1),
-                (32, 8, 1),
-                (
-                    d_vis_sub,
-                    d_wgt_norm,
-                    d_uvw_sub,
-                    d_sub_freqs,
-                    d_poly_coeffs,
-                    d_plane_grid,
-                    d_seed,
-                    np.int32(nbl),
-                    np.int32(nsub_eff),
-                    np.int32(eff_grid_nu),
-                    np.int32(eff_nv),
-                    np.float64(pixsize_x),
-                    np.float64(pixsize_y),
-                    np.int32(supp),
-                    np.int32(deg),
-                    np.float64(lshift),
-                    np.float64(mshift),
-                    np.float64(nshift),
-                    np.int32(1 if do_shift else 0),
-                    np.int32(1 if flip_u else 0),
-                    np.int32(1 if flip_v else 0),
-                    np.int32(1 if flip_w else 0),
-                    np.int32(p0),
-                    np.float64(w0),
-                    np.float64(xdw),
-                    np.float64(wshift),
-                    np.int32(1 if p0 == 0 else 0),
-                ),
-            )
-            d_img_c = cp.fft.ifft2(d_plane_grid) * np.float32(eff_grid_nu * eff_nv)
-            d_img_c = cp.ascontiguousarray(d_img_c, dtype=cp.complex64)
-            wscreen_kernel(
-                (gx_grid, gy_grid, 1),
-                (32, 8, 1),
-                (
-                    d_img_c,
-                    d_rgrid,
-                    np.int32(eff_grid_nu),
-                    np.int32(eff_nv),
-                    np.int32(npix_x),
-                    np.int32(npix_y),
-                    np.float64(pixsize_x),
-                    np.float64(pixsize_y),
-                    np.float64(lshift),
-                    np.float64(mshift),
-                    np.float64(nshift),
-                    np.float64(w0),
-                ),
-            )
+        need_fresnel = not return_dirty
+        if need_fresnel:
+            req_grid_elems = b_nt * eff_grid_nu * eff_nv
+            if d_rgrid_buf is None or d_rgrid_buf.size < req_grid_elems:
+                d_rgrid_buf = cp.empty(req_grid_elems, dtype=cp.float32)
+                d_seed_buf = cp.empty(req_grid_elems, dtype=cp.uint8)
+                d_tmp_mask_buf = cp.empty(req_grid_elems, dtype=cp.uint8)
+            d_rgrid = d_rgrid_buf[:req_grid_elems].reshape((b_nt, eff_nv, eff_grid_nu))
+            d_seed = d_seed_buf[:req_grid_elems].reshape((b_nt, eff_grid_nu, eff_nv))
+            d_tmp_mask = d_tmp_mask_buf[:req_grid_elems].reshape((b_nt, eff_grid_nu, eff_nv))
+            d_seed.fill(0)
+            d_seed_ptr: Any = d_seed
+            d_rgrid_ptr: Any = d_rgrid
+            d_dirty_ptr: Any = 0
+        else:
+            d_rgrid = None
+            d_seed = None
+            d_tmp_mask = None
+            d_seed_ptr = 0
+            d_rgrid_ptr = 0
+            d_dirty_ptr = d_out
 
-        wcorr_kernel(
-            (gx_grid, gy_grid, 1),
+        # 2. Batched (u, v, w) w-gridding splatting across all b_nt snapshots and all supp w-planes
+        splat_batch_kernel(
+            (gx_splat, gy_splat, b_nt),
             (32, 8, 1),
             (
-                d_rgrid,
+                d_vis,
+                d_wgt,
+                d_uvw,
+                d_delays,
+                d_sub_offsets,
+                d_sub_freqs,
+                d_sub_delays,
+                d_wmax[t0 : t0 + b_nt],
+                d_poly_coeffs,
+                d_plane_grid,
+                d_seed_ptr,
+                np.int32(t0),
+                np.int32(b_nt),
+                np.int32(nbl),
+                np.int32(nchan),
+                np.int32(nsub_eff),
+                np.int32(nt_in),
+                np.int32(nplanes),
+                np.int32(eff_grid_nu),
+                np.int32(eff_nv),
+                np.float64(pixsize_x),
+                np.float64(pixsize_y),
+                np.float64(min_uv),
+                np.int32(1 if collapse_channels else 0),
+                np.int32(1 if exact_uvw else 0),
+                np.int32(supp),
+                np.int32(deg),
+                np.float64(lshift),
+                np.float64(mshift),
+                np.float64(nshift),
+                np.int32(1 if do_shift else 0),
+                np.int32(1 if flip_u else 0),
+                np.int32(1 if flip_v else 0),
+                np.int32(1 if flip_w else 0),
+                np.float64(wmin),
+                np.float64(dw),
+                np.float64(xdw),
+                np.float64(wshift),
+            ),
+        )
+
+        # 3. Batched 2D backward FFT across (b_nt * nplanes) planes (cuFFT)
+        d_plane_ifft = cp.ascontiguousarray(
+            cp.fft.ifft2(d_plane_grid, axes=(-2, -1)), dtype=cp.complex64
+        )
+
+        # 4. Fused batched w-screen accumulation + 1/(cor_w * n) correction
+        wscreen_corr_kernel(
+            (gx_grid, gy_grid, b_nt),
+            (32, 8, 1),
+            (
+                d_plane_ifft,
+                d_nvalid[t0 : t0 + b_nt],
                 d_cor_x,
                 d_cor_wgtpsi,
+                d_cfu_ptr,
+                d_cfv_ptr,
+                d_rgrid_ptr,
+                d_dirty_ptr,
+                np.int32(t0),
+                np.int32(b_nt),
+                np.int32(eff_nt_out),
+                np.int32(nplanes),
                 np.int32(n_cor),
                 np.int32(eff_grid_nu),
                 np.int32(eff_nv),
@@ -2987,66 +3021,57 @@ def _dedisperse_and_wgridder_3d_gpu(
                 np.float64(lshift),
                 np.float64(mshift),
                 np.float64(nshift),
+                np.float64(wmin),
                 np.float64(dw),
                 np.int32(1 if divide_by_n else 0),
+                np.int32(1 if use_snapshot_norm else 0),
             ),
         )
+        del d_plane_ifft
 
-        d_fft_r = cp.ascontiguousarray(cp.fft.fft2(d_rgrid), dtype=cp.complex64)
-        fft_to_fht_kernel(
-            (gx_grid, gy_grid, 1),
-            (32, 8, 1),
-            (
-                d_fft_r,
-                d_fht,
-                np.int32(eff_grid_nu),
-                np.int32(eff_nv),
-            ),
+        if return_dirty:
+            continue
+
+        # 5. Batched 2D real-to-complex forward FFT -> Hermitian half-plane (b_nt, nv, u_half)
+        d_rfft_hp = cp.ascontiguousarray(
+            cp.fft.rfft2(d_rgrid, axes=(-2, -1)), dtype=cp.complex64
         )
 
+        # 6. Batched Fresnel mask dilation & half-plane / sparse extraction
         du_f = min(eff_grid_nu // 2, int(math.ceil(wmax_d * lmax * eff_grid_nu * pixsize_x)) + hsupp + 3)
         dv_f = min(eff_nv // 2, int(math.ceil(wmax_d * mmax * eff_nv * pixsize_y)) + hsupp + 3)
-        dilate_v_kernel(
-            (gx_grid, gy_grid, 1),
+        dilate_v_batch_kernel(
+            (gx_grid, gy_grid, b_nt),
             (32, 8, 1),
             (
                 d_seed,
                 d_tmp_mask,
+                np.int32(b_nt),
                 np.int32(eff_grid_nu),
                 np.int32(eff_nv),
                 np.int32(dv_f),
             ),
         )
-        dilate_u_kernel(
-            (gx_grid, gy_grid, 1),
+        extract_hp_batch_kernel(
+            (gx_hp, gy_hp, b_nt),
             (32, 8, 1),
             (
+                d_rfft_hp,
                 d_tmp_mask,
-                d_fht,
-                np.int32(eff_grid_nu),
-                np.int32(eff_nv),
-                np.int32(du_f),
-            ),
-        )
-
-        snap_scale = np.float32(1.0 / float(n_valid)) if (use_snapshot_norm and divide_by_n) else np.float32(1.0)
-        fht_to_hp_kernel(
-            (gx_hp, gy_hp, 1),
-            (32, 8, 1),
-            (
-                d_fht,
                 d_uv_to_m_ptr,
                 d_out,
-                np.int32(t),
+                np.int32(t0),
+                np.int32(b_nt),
                 np.int32(eff_nt_out),
                 np.int32(eff_grid_nu),
                 np.int32(eff_nv),
                 np.int32(u_half),
-                snap_scale,
+                np.int32(du_f),
                 np.float32(uv_threshold),
                 sparse_flag,
             ),
         )
+        del d_rfft_hp
 
     return d_out
 
@@ -3105,7 +3130,7 @@ def dedisperse_and_rasterise_chunk_cpu(
     nv: Optional[int] = None,
     mode: str = "nearest",
     epsilon: float = 1e-5,
-    do_wgridding: bool = False,
+    do_wgridding: bool = True,
     sigma_min: float = 1.1,
     sigma_max: float = 2.6,
     center_x: float = 0.0,
@@ -3113,7 +3138,7 @@ def dedisperse_and_rasterise_chunk_cpu(
     allow_nshift: bool = True,
     apply_w_phase: bool = True,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     normalise_mode: Optional[str] = None,
@@ -3411,7 +3436,7 @@ def dedisperse_and_rasterise_chunk_gpu(
     nv: Optional[int] = None,
     mode: str = "nearest",
     epsilon: float = 1e-5,
-    do_wgridding: bool = False,
+    do_wgridding: bool = True,
     sigma_min: float = 1.1,
     sigma_max: float = 2.6,
     center_x: float = 0.0,
@@ -3419,7 +3444,7 @@ def dedisperse_and_rasterise_chunk_gpu(
     allow_nshift: bool = True,
     apply_w_phase: bool = True,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     normalise_mode: Optional[str] = None,
@@ -3433,6 +3458,9 @@ def dedisperse_and_rasterise_chunk_gpu(
     return_sparse: bool = False,
     flat_indices: Optional[Any] = None,
     return_host: bool = True,
+    return_dirty: bool = False,
+    d_cfu: Optional[Any] = None,
+    d_cfv: Optional[Any] = None,
 ) -> Any:
     """
     CUDA-accelerated fused visibility dedispersion and direct-to-grid Hermitian
@@ -3619,6 +3647,9 @@ def dedisperse_and_rasterise_chunk_gpu(
                 divide_by_n=eff_divide_by_n,
                 use_snapshot_norm=use_snapshot_norm,
                 uv_threshold=thr,
+                return_dirty=bool(return_dirty),
+                d_cfu=d_cfu,
+                d_cfv=d_cfv,
             )
             if return_host:
                 return cp.asnumpy(d_out)
@@ -3750,6 +3781,8 @@ def dedisperse_and_rasterise_chunk_gpu(
                     np.int32(min_valid_channels),
                     np.int32(mode_id),
                     sparse_flag,
+                    np.int32(1 if flip_u else 0),
+                    np.int32(1 if flip_v else 0),
                 ),
             )
         else:
@@ -3787,6 +3820,8 @@ def dedisperse_and_rasterise_chunk_gpu(
                     np.int32(1 if exact_uvw else 0),
                     np.int32(mode_id),
                     sparse_flag,
+                    np.int32(1 if flip_u else 0),
+                    np.int32(1 if flip_v else 0),
                 ),
             )
 
@@ -4450,8 +4485,8 @@ if HAS_NUMBA:
                                         re_tap, np.float32(-im_tap), kw, uv_to_m, out_re, out_im, out_w,
                                     )
                     elif mode_id == 0:
-                        u_f = (u_m * freq_over_c) / du
-                        v_f = (v_m * freq_over_c) / dv
+                        u_f = ((u_m * su) * freq_over_c) / du
+                        v_f = ((v_m * sv) * freq_over_c) / dv
                         if not (math.isfinite(u_f) and math.isfinite(v_f)) or abs(u_f) > 1.0e15 or abs(v_f) > 1.0e15:
                             continue
                         u_cell = int(round(u_f))
@@ -4470,8 +4505,8 @@ if HAS_NUMBA:
                             vr_f, vi_f, wf, uv_to_m, out_re, out_im, out_w,
                         )
                     else:
-                        uf = (u_m * freq_over_c) / du
-                        vf = (v_m * freq_over_c) / dv
+                        uf = ((u_m * su) * freq_over_c) / du
+                        vf = ((v_m * sv) * freq_over_c) / dv
                         if not (math.isfinite(uf) and math.isfinite(vf)) or abs(uf) > 1.0e15 or abs(vf) > 1.0e15:
                             continue
                         if uf < 0.0:
@@ -4792,8 +4827,8 @@ def _dedisperse_and_rasterise_subband_numpy(
                                     out_vis[m_idx, s, t] += np.complex64(complex(re_tap, -im_tap))
                                     out_wgt[m_idx, s, t] += kw
                 elif mode_id == 0:
-                    u_f = (u_m * freq_over_c) / du
-                    v_f = (v_m * freq_over_c) / dv
+                    u_f = ((u_m * su) * freq_over_c) / du
+                    v_f = ((v_m * sv) * freq_over_c) / dv
                     if not (math.isfinite(u_f) and math.isfinite(v_f)) or abs(u_f) > 1.0e15 or abs(v_f) > 1.0e15:
                         continue
                     u_cell = int(round(u_f))
@@ -4807,8 +4842,8 @@ def _dedisperse_and_rasterise_subband_numpy(
                             out_vis[m_idx, s, t] += np.complex64(complex(vr_f, vi_f))
                             out_wgt[m_idx, s, t] += wf
                 else:
-                    uf = (u_m * freq_over_c) / du
-                    vf = (v_m * freq_over_c) / dv
+                    uf = ((u_m * su) * freq_over_c) / du
+                    vf = ((v_m * sv) * freq_over_c) / dv
                     if not (math.isfinite(uf) and math.isfinite(vf)) or abs(uf) > 1.0e15 or abs(vf) > 1.0e15:
                         continue
                     if uf < 0.0:
@@ -4941,7 +4976,7 @@ def dedisperse_and_rasterise_subband_cpu(
     allow_nshift: bool = True,
     apply_w_phase: bool = True,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     normalise_mode: Optional[str] = None,
@@ -5183,7 +5218,7 @@ def dedisperse_and_rasterise_subband_gpu(
     allow_nshift: bool = True,
     apply_w_phase: bool = True,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     normalise_mode: Optional[str] = None,

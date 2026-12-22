@@ -576,7 +576,9 @@ extern "C" __global__ void dedisperse_and_rasterise_collapsed_kernel(
     double min_uv_distance_m,
     int min_valid_channels,
     int mode,
-    int sparse_output
+    int sparse_output,
+    int flip_u,
+    int flip_v
 ) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= nt_out) {
@@ -590,6 +592,8 @@ extern "C" __global__ void dedisperse_and_rasterise_collapsed_kernel(
     const size_t bl_uvw_stride = 3ULL * static_cast<size_t>(nt_in);
     const double freq_over_c = mean_freq_hz / kSpeedOfLightMps;
     const long long nv_ll = static_cast<long long>(nv);
+    const double su = (flip_u != 0) ? -1.0 : 1.0;
+    const double sv = (flip_v != 0) ? -1.0 : 1.0;
 
     for (int bl = blockIdx.y * blockDim.y + threadIdx.y; bl < nbl; bl += gridDim.y * blockDim.y) {
         const size_t base_vis = static_cast<size_t>(bl) * bl_vis_stride;
@@ -634,8 +638,8 @@ extern "C" __global__ void dedisperse_and_rasterise_collapsed_kernel(
             continue;
         }
 
-        const double u_f = (u_m_t * freq_over_c) / du;
-        const double v_f = (v_m_t * freq_over_c) / dv;
+        const double u_f = ((u_m_t * su) * freq_over_c) / du;
+        const double v_f = ((v_m_t * sv) * freq_over_c) / dv;
         if (!isfinite(u_f) || !isfinite(v_f) || fabs(u_f) > 1.0e15 || fabs(v_f) > 1.0e15) {
             continue;
         }
@@ -1471,7 +1475,9 @@ extern "C" __global__ void dedisperse_and_rasterise_subband_kernel(
     int collapse_channels,
     int exact_uvw,
     int mode,
-    int sparse_output
+    int sparse_output,
+    int flip_u,
+    int flip_v
 ) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= nt_out) {
@@ -1484,6 +1490,8 @@ extern "C" __global__ void dedisperse_and_rasterise_subband_kernel(
     const size_t bl_vis_stride = static_cast<size_t>(nchan) * static_cast<size_t>(nt_in);
     const size_t bl_uvw_stride = 3ULL * static_cast<size_t>(nt_in);
     const long long nv_ll = static_cast<long long>(nv);
+    const double su = (flip_u != 0) ? -1.0 : 1.0;
+    const double sv = (flip_v != 0) ? -1.0 : 1.0;
 
     for (int bl = blockIdx.y * blockDim.y + threadIdx.y; bl < nbl; bl += gridDim.y * blockDim.y) {
         const size_t base_vis = static_cast<size_t>(bl) * bl_vis_stride;
@@ -1544,8 +1552,8 @@ extern "C" __global__ void dedisperse_and_rasterise_subband_kernel(
                 const double u_m = uvw_3d[base_uvw + static_cast<size_t>(t_uvw)];
                 const double v_m = uvw_3d[base_uvw + static_cast<size_t>(nt_in) + static_cast<size_t>(t_uvw)];
                 const double freq_over_c = sub_freqs_hz[s] / kSpeedOfLightMps;
-                const double u_f = (u_m * freq_over_c) / du;
-                const double v_f = (v_m * freq_over_c) / dv;
+                const double u_f = ((u_m * su) * freq_over_c) / du;
+                const double v_f = ((v_m * sv) * freq_over_c) / dv;
                 if (!isfinite(u_f) || !isfinite(v_f) || fabs(u_f) > 1.0e15 || fabs(v_f) > 1.0e15) {
                     continue;
                 }
@@ -1647,8 +1655,8 @@ extern "C" __global__ void dedisperse_and_rasterise_subband_kernel(
                 const double u_m = uvw_3d[base_uvw + static_cast<size_t>(t_uvw)];
                 const double v_m = uvw_3d[base_uvw + static_cast<size_t>(nt_in) + static_cast<size_t>(t_uvw)];
                 const double freq_over_c = sub_freqs_hz[s] / kSpeedOfLightMps;
-                double uf = (u_m * freq_over_c) / du;
-                double vf = (v_m * freq_over_c) / dv;
+                double uf = ((u_m * su) * freq_over_c) / du;
+                double vf = ((v_m * sv) * freq_over_c) / dv;
                 if (!isfinite(uf) || !isfinite(vf) || fabs(uf) > 1.0e15 || fabs(vf) > 1.0e15) {
                     continue;
                 }
@@ -2566,8 +2574,8 @@ extern "C" __global__ void dedisperse_and_rasterise_subband_active_kernel(
                     vr, vi, out_w, ku, kv, uv_to_m, active_vis, active_wgt
                 );
             } else if (mode == 0) {
-                const double u_f = (u_m * freq_over_c) / du;
-                const double v_f = (v_m * freq_over_c) / dv;
+                const double u_f = ((u_m * su) * freq_over_c) / du;
+                const double v_f = ((v_m * sv) * freq_over_c) / dv;
                 if (!isfinite(u_f) || !isfinite(v_f) || fabs(u_f) > 1.0e15 || fabs(v_f) > 1.0e15) {
                     continue;
                 }
@@ -2587,8 +2595,8 @@ extern "C" __global__ void dedisperse_and_rasterise_subband_active_kernel(
                     uv_to_m, active_vis, active_wgt
                 );
             } else {
-                double uf = (u_m * freq_over_c) / du;
-                double vf = (v_m * freq_over_c) / dv;
+                double uf = ((u_m * su) * freq_over_c) / du;
+                double vf = ((v_m * sv) * freq_over_c) / dv;
                 if (!isfinite(uf) || !isfinite(vf) || fabs(uf) > 1.0e15 || fabs(vf) > 1.0e15) {
                     continue;
                 }
@@ -2784,4 +2792,635 @@ extern "C" __global__ void dedisperse_active_cell_matrix_kernel(
             out_dedisp[out_idx] = out_v;
         }
     }
+}
+
+
+// =============================================================================
+// Batched DUCC W-Gridding Kernels (Zero Python Per-Timestamp / Channel Loop)
+// =============================================================================
+
+namespace {
+
+__device__ __forceinline__ void ducc_eval_poly_w_all(
+    const float wbase,
+    const int supp,
+    const int deg,
+    const float* __restrict__ poly_coeffs,
+    float* __restrict__ kw
+) {
+    const float z0 = wbase * 2.0f + static_cast<float>(supp - 1);
+    const float z2 = z0 * z0;
+    const int lim = (supp + 1) >> 1;
+    const int stride = deg + 1;
+    for (int i = 0; i < lim; ++i) {
+        const float* __restrict__ row = poly_coeffs + i * stride;
+        float tz = row[0];
+        float tz2 = row[1];
+        for (int j = 2; j < deg; j += 2) {
+            tz = fmaf(tz, z2, row[j]);
+            tz2 = fmaf(tz2, z2, row[j + 1]);
+        }
+        const float prod_z = tz * z0;
+        kw[i] = tz2 + prod_z;
+        kw[supp - 1 - i] = tz2 - prod_z;
+    }
+}
+
+}  // namespace
+
+
+/**
+ * Per-snapshot metadata reduction for a batch of ``batch_nt`` timestamps in
+ * batched DUCC w-gridding: computes ``wmax[t_local]``, ``nvalid[t_local]``,
+ * ``wmin_abs[t_local]``, and ``wmax_abs[t_local]``.
+ *
+ * Launch geometry:
+ *   block = (256, 1, 1)
+ *   grid  = (batch_nt, 1, 1)
+ */
+extern "C" __global__ void compute_w3d_batch_meta_kernel(
+    const float2* __restrict__ vis_3d,
+    const float* __restrict__ wgt_3d,
+    const double* __restrict__ uvw_3d,
+    const int* __restrict__ delays,
+    const int* __restrict__ sub_offsets,
+    const double* __restrict__ sub_freqs_hz,
+    const int* __restrict__ sub_delays,
+    const int* __restrict__ raw_valid_chans,
+    const int* __restrict__ dedisp_valid_chans,
+    float* __restrict__ out_wmax,
+    int* __restrict__ out_nvalid,
+    double* __restrict__ out_wmin_abs,
+    double* __restrict__ out_wmax_abs,
+    int t_start,
+    int batch_nt,
+    int nbl,
+    int nchan,
+    int nsub_eff,
+    int nt_in,
+    double min_uv_distance_m,
+    int min_valid_channels,
+    int collapse_channels,
+    int exact_uvw,
+    int flip_w
+) {
+    __shared__ float s_wmax[256];
+    __shared__ int s_nvalid[256];
+    __shared__ double s_wmin[256];
+    __shared__ double s_wmax_abs[256];
+
+    const int t_local = blockIdx.x;
+    if (t_local >= batch_nt) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int t = t_start + t_local;
+
+    const bool snap_ok = is_snapshot_valid(
+        t, nchan, collapse_channels, min_valid_channels, raw_valid_chans, dedisp_valid_chans
+    );
+
+    float loc_wmax = 0.0f;
+    int loc_nvalid = 0;
+    double loc_wmin = 1.0e300;
+    double loc_wmax_abs = -1.0;
+
+    if (snap_ok) {
+        const size_t bl_vis_stride = static_cast<size_t>(nchan) * static_cast<size_t>(nt_in);
+        const size_t bl_uvw_stride = 3ULL * static_cast<size_t>(nt_in);
+        const int is_collapsed = (collapse_channels != 0 && nsub_eff == 1) ? 1 : 0;
+        const double sw = (flip_w != 0) ? -1.0 : 1.0;
+        const long long total_pairs = static_cast<long long>(nbl) * static_cast<long long>(nsub_eff);
+
+        for (long long pair = tid; pair < total_pairs; pair += blockDim.x) {
+            const int bl = static_cast<int>(pair / nsub_eff);
+            const int s = static_cast<int>(pair % nsub_eff);
+            const int c0 = sub_offsets[s];
+            const int c1 = sub_offsets[s + 1];
+            const size_t base_vis = static_cast<size_t>(bl) * bl_vis_stride;
+            const size_t base_uvw = static_cast<size_t>(bl) * bl_uvw_stride;
+
+            double sum_w = 0.0;
+            double sum_re = 0.0;
+            double sum_im = 0.0;
+            for (int c = c0; c < c1; ++c) {
+                const int t_src = t + delays[c];
+                if (t_src < 0 || t_src >= nt_in) {
+                    continue;
+                }
+                const size_t vis_idx = base_vis + static_cast<size_t>(c) * static_cast<size_t>(nt_in) + static_cast<size_t>(t_src);
+                const float w = wgt_3d[vis_idx];
+                if (w <= 0.0f || !isfinite(w)) {
+                    continue;
+                }
+                const float2 v = vis_3d[vis_idx];
+                if (!isfinite(v.x) || !isfinite(v.y)) {
+                    continue;
+                }
+                if (min_uv_distance_m > 0.0) {
+                    const double u_src = uvw_3d[base_uvw + static_cast<size_t>(t_src)];
+                    const double v_src = uvw_3d[base_uvw + static_cast<size_t>(nt_in) + static_cast<size_t>(t_src)];
+                    if (!passes_uv_distance(u_src, v_src, min_uv_distance_m)) {
+                        continue;
+                    }
+                }
+                const double wd = static_cast<double>(w);
+                sum_w += wd;
+                sum_re += static_cast<double>(v.x) * wd;
+                sum_im += static_cast<double>(v.y) * wd;
+            }
+            if (sum_w > 0.0) {
+                const float wf = static_cast<float>(sum_w);
+                if (wf > loc_wmax) {
+                    loc_wmax = wf;
+                }
+                loc_nvalid += 1;
+                if (sum_re != 0.0 || sum_im != 0.0) {
+                    int t_uvw = t;
+                    if (is_collapsed == 0 && exact_uvw != 0) {
+                        const int ts = t + sub_delays[s];
+                        t_uvw = (ts < 0) ? 0 : ((ts >= nt_in) ? (nt_in - 1) : ts);
+                    }
+                    const double w_m = uvw_3d[base_uvw + 2ULL * static_cast<size_t>(nt_in) + static_cast<size_t>(t_uvw)];
+                    if (isfinite(w_m)) {
+                        const double w_abs = fabs((w_m * sw) * (sub_freqs_hz[s] / kSpeedOfLightMps));
+                        if (w_abs < loc_wmin) loc_wmin = w_abs;
+                        if (w_abs > loc_wmax_abs) loc_wmax_abs = w_abs;
+                    }
+                }
+            }
+        }
+    }
+
+    s_wmax[tid] = loc_wmax;
+    s_nvalid[tid] = loc_nvalid;
+    s_wmin[tid] = loc_wmin;
+    s_wmax_abs[tid] = loc_wmax_abs;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            if (s_wmax[tid + stride] > s_wmax[tid]) s_wmax[tid] = s_wmax[tid + stride];
+            s_nvalid[tid] += s_nvalid[tid + stride];
+            if (s_wmin[tid + stride] < s_wmin[tid]) s_wmin[tid] = s_wmin[tid + stride];
+            if (s_wmax_abs[tid + stride] > s_wmax_abs[tid]) s_wmax_abs[tid] = s_wmax_abs[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        out_wmax[t_local] = s_wmax[0];
+        out_nvalid[t_local] = s_nvalid[0];
+        out_wmin_abs[t_local] = s_wmin[0];
+        out_wmax_abs[t_local] = s_wmax_abs[0];
+    }
+}
+
+
+/**
+ * Batched DUCC w-gridding splatting kernel across ``batch_nt`` timestamps
+ * and all ``supp`` w-planes in a single launch.
+ *
+ * Writes into ``plane_grid[t_local, p0, iu, iv]`` of shape
+ * ``(batch_nt, nplanes, grid_nu, nv)``.
+ *
+ * Launch geometry:
+ *   block = (32, 8, 1)  [x: subband/channel s, y: baseline bl]
+ *   grid  = (ceil(nsub_eff / 32), min(65535, ceil(nbl / 8)), batch_nt)
+ */
+extern "C" __global__ void dedisperse_and_wgridder_3d_batch_splat_kernel(
+    const float2* __restrict__ vis_3d,
+    const float* __restrict__ wgt_3d,
+    const double* __restrict__ uvw_3d,
+    const int* __restrict__ delays,
+    const int* __restrict__ sub_offsets,
+    const double* __restrict__ sub_freqs_hz,
+    const int* __restrict__ sub_delays,
+    const float* __restrict__ batch_wmax,
+    const float* __restrict__ poly_coeffs,
+    float2* __restrict__ plane_grid,
+    unsigned char* __restrict__ fresnel_seed,
+    int t_start,
+    int batch_nt,
+    int nbl,
+    int nchan,
+    int nsub_eff,
+    int nt_in,
+    int nplanes,
+    int grid_nu,
+    int nv,
+    double pixsize_x,
+    double pixsize_y,
+    double min_uv_distance_m,
+    int collapse_channels,
+    int exact_uvw,
+    int supp,
+    int deg,
+    double lshift,
+    double mshift,
+    double nshift,
+    int do_shift,
+    int flip_u,
+    int flip_v,
+    int flip_w,
+    double wmin,
+    double dw,
+    double xdw,
+    double wshift
+) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t_local = blockIdx.z;
+    if (s >= nsub_eff || t_local >= batch_nt) {
+        return;
+    }
+
+    const float wmax = batch_wmax[t_local];
+    if (wmax <= 0.0f) {
+        return;
+    }
+
+    const int t = t_start + t_local;
+    const int c0 = sub_offsets[s];
+    const int c1 = sub_offsets[s + 1];
+    const double freq_over_c = sub_freqs_hz[s] / kSpeedOfLightMps;
+    const double su = (flip_u != 0) ? -1.0 : 1.0;
+    const double sv = (flip_v != 0) ? -1.0 : 1.0;
+    const double sw = (flip_w != 0) ? -1.0 : 1.0;
+    const int half_supp = supp >> 1;
+    const int is_collapsed = (collapse_channels != 0 && nsub_eff == 1) ? 1 : 0;
+    const double inv_wmax = 1.0 / static_cast<double>(wmax);
+
+    const size_t bl_vis_stride = static_cast<size_t>(nchan) * static_cast<size_t>(nt_in);
+    const size_t bl_uvw_stride = 3ULL * static_cast<size_t>(nt_in);
+    const size_t plane_stride = static_cast<size_t>(grid_nu) * static_cast<size_t>(nv);
+    const size_t t_plane_base = static_cast<size_t>(t_local) * static_cast<size_t>(nplanes) * plane_stride;
+    const size_t t_seed_base = static_cast<size_t>(t_local) * plane_stride;
+
+    float ku[8];
+    float kv[8];
+    float kw[8];
+
+    for (int bl = blockIdx.y * blockDim.y + threadIdx.y; bl < nbl; bl += gridDim.y * blockDim.y) {
+        const size_t base_vis = static_cast<size_t>(bl) * bl_vis_stride;
+        const size_t base_uvw = static_cast<size_t>(bl) * bl_uvw_stride;
+
+        double sum_re = 0.0;
+        double sum_im = 0.0;
+        double sum_w = 0.0;
+        for (int c = c0; c < c1; ++c) {
+            const int t_src = t + delays[c];
+            if (t_src < 0 || t_src >= nt_in) {
+                continue;
+            }
+            const size_t vis_idx = base_vis + static_cast<size_t>(c) * static_cast<size_t>(nt_in) + static_cast<size_t>(t_src);
+            const float w = wgt_3d[vis_idx];
+            if (w <= 0.0f || !isfinite(w)) {
+                continue;
+            }
+            const float2 v = vis_3d[vis_idx];
+            if (!isfinite(v.x) || !isfinite(v.y)) {
+                continue;
+            }
+            if (min_uv_distance_m > 0.0) {
+                const double u_src = uvw_3d[base_uvw + static_cast<size_t>(t_src)];
+                const double v_src = uvw_3d[base_uvw + static_cast<size_t>(nt_in) + static_cast<size_t>(t_src)];
+                if (!passes_uv_distance(u_src, v_src, min_uv_distance_m)) {
+                    continue;
+                }
+            }
+            const double wd = static_cast<double>(w);
+            sum_re += static_cast<double>(v.x) * wd;
+            sum_im += static_cast<double>(v.y) * wd;
+            sum_w += wd;
+        }
+        if (sum_w <= 0.0) {
+            continue;
+        }
+
+        float vr = static_cast<float>(sum_re * inv_wmax);
+        float vi = static_cast<float>(sum_im * inv_wmax);
+        if (vr == 0.0f && vi == 0.0f) {
+            continue;
+        }
+
+        int t_uvw = t;
+        if (is_collapsed == 0 && exact_uvw != 0) {
+            const int ts = t + sub_delays[s];
+            t_uvw = (ts < 0) ? 0 : ((ts >= nt_in) ? (nt_in - 1) : ts);
+        }
+        double u_lam = (uvw_3d[base_uvw + static_cast<size_t>(t_uvw)] * su) * freq_over_c;
+        double v_lam = (uvw_3d[base_uvw + static_cast<size_t>(nt_in) + static_cast<size_t>(t_uvw)] * sv) * freq_over_c;
+        double w_lam = (uvw_3d[base_uvw + 2ULL * static_cast<size_t>(nt_in) + static_cast<size_t>(t_uvw)] * sw) * freq_over_c;
+        if (!isfinite(u_lam) || !isfinite(v_lam) || !isfinite(w_lam)) {
+            continue;
+        }
+
+        ducc_fixw_and_phase(u_lam, v_lam, w_lam, vr, vi, lshift, mshift, nshift, do_shift);
+
+        float ufrac = 0.0f;
+        float vfrac = 0.0f;
+        int iu0 = 0;
+        int iv0 = 0;
+        ducc_getpix(u_lam, v_lam, pixsize_x, pixsize_y, grid_nu, nv, supp, ufrac, vfrac, iu0, iv0);
+
+        if (fresnel_seed != nullptr) {
+            int uc = (iu0 + half_supp) % grid_nu;
+            if (uc < 0) uc += grid_nu;
+            int vc = (iv0 + half_supp) % nv;
+            if (vc < 0) vc += nv;
+            const int xuc = (uc == 0) ? 0 : (grid_nu - uc);
+            const int xvc = (vc == 0) ? 0 : (nv - vc);
+            fresnel_seed[t_seed_base + static_cast<size_t>(uc) * static_cast<size_t>(nv) + static_cast<size_t>(vc)] = 1;
+            fresnel_seed[t_seed_base + static_cast<size_t>(xuc) * static_cast<size_t>(nv) + static_cast<size_t>(xvc)] = 1;
+        }
+
+        const int minplane = max(0, static_cast<int>((w_lam + wshift) * xdw));
+        const float wbase = static_cast<float>(xdw * (wmin + static_cast<double>(minplane) * dw - w_lam));
+        ducc_eval_poly_uv(ufrac, vfrac, supp, deg, poly_coeffs, ku, kv);
+        ducc_eval_poly_w_all(wbase, supp, deg, poly_coeffs, kw);
+
+        for (int nth = 0; nth < supp; ++nth) {
+            const int p0 = minplane + nth;
+            if (p0 < 0 || p0 >= nplanes) {
+                continue;
+            }
+            const float kw_val = kw[nth];
+            const float vr_w = vr * kw_val;
+            const float vi_w = vi * kw_val;
+            const size_t p_base = t_plane_base + static_cast<size_t>(p0) * plane_stride;
+
+            for (int cu = 0; cu < supp; ++cu) {
+                int iu = iu0 + cu;
+                if (iu < 0) iu += grid_nu;
+                else if (iu >= grid_nu) iu -= grid_nu;
+                const float ku_val = ku[cu];
+                const float vr_u = vr_w * ku_val;
+                const float vi_u = vi_w * ku_val;
+                const size_t row_base = p_base + static_cast<size_t>(iu) * static_cast<size_t>(nv);
+                for (int cv = 0; cv < supp; ++cv) {
+                    int iv = iv0 + cv;
+                    if (iv < 0) iv += nv;
+                    else if (iv >= nv) iv -= nv;
+                    const float kv_val = kv[cv];
+                    const size_t cell = row_base + static_cast<size_t>(iv);
+                    atomicAdd(&plane_grid[cell].x, vr_u * kv_val);
+                    atomicAdd(&plane_grid[cell].y, vi_u * kv_val);
+                }
+            }
+        }
+    }
+}
+
+
+/**
+ * Fused batched w-screen accumulation + DUCC w-correction (1 / (cor_w * n))
+ * across ``batch_nt`` timestamps and ``nplanes`` w-planes.
+ *
+ * ``plane_grid`` is the output of ``cp.fft.ifft2(..., axes=(-2, -1))`` of shape
+ * ``(batch_nt, nplanes, grid_nu, nv)`` (already scaled by 1/(grid_nu*nv),
+ * which cancels the 1/(grid_nu*nv) normalisation in DUCC apply_w_corrections_rgrid).
+ *
+ * Outputs:
+ *   - If ``rgrid_nv_nu != nullptr``: writes transposed real grid of shape
+ *     ``(batch_nt, nv, grid_nu)`` ready for ``cp.fft.rfft2(..., axes=(-2, -1))``.
+ *   - If ``dirty_out != nullptr``: writes cropped & deapodised dirty image cube
+ *     ``dirty_out[t_start + t_local, y, x]`` of shape ``(nt_out, nydirty, nxdirty)``
+ *     using ``cfu[|dx|] * cfv[|dy|]`` directly (zero forward-FFT + C2R overhead!).
+ *
+ * Launch geometry:
+ *   block = (32, 8, 1)  [x: jx in [0, nv), y: ix in [0, grid_nu)]
+ *   grid  = (ceil(nv / 32), ceil(grid_nu / 8), batch_nt)
+ */
+extern "C" __global__ void ducc_wscreen_and_corr_batch_kernel(
+    const float2* __restrict__ plane_grid,
+    const int* __restrict__ batch_nvalid,
+    const double* __restrict__ cor_x,
+    const double* __restrict__ cor_wgtpsi,
+    const float* __restrict__ cfu,
+    const float* __restrict__ cfv,
+    float* __restrict__ rgrid_nv_nu,
+    float* __restrict__ dirty_out,
+    int t_start,
+    int batch_nt,
+    int nt_out,
+    int nplanes,
+    int n_cor,
+    int grid_nu,
+    int nv,
+    int nxdirty,
+    int nydirty,
+    double pixsize_x,
+    double pixsize_y,
+    double lshift,
+    double mshift,
+    double nshift,
+    double wmin,
+    double dw,
+    int divide_by_n,
+    int use_snapshot_norm
+) {
+    const int jx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ix = blockIdx.y * blockDim.y + threadIdx.y;
+    const int t_local = blockIdx.z;
+    if (ix >= grid_nu || jx >= nv || t_local >= batch_nt) {
+        return;
+    }
+
+    const int n_valid = batch_nvalid[t_local];
+    if (n_valid <= 0) {
+        if (rgrid_nv_nu != nullptr) {
+            rgrid_nv_nu[(static_cast<size_t>(t_local) * static_cast<size_t>(nv) + static_cast<size_t>(jx)) * static_cast<size_t>(grid_nu) + static_cast<size_t>(ix)] = 0.0f;
+        }
+        return;
+    }
+
+    const int hnx = nxdirty / 2;
+    const int hny = nydirty / 2;
+    const int kx_raw = (ix <= grid_nu / 2) ? ix : (ix - grid_nu);
+    const int ky_raw = (jx <= nv / 2) ? jx : (jx - nv);
+    const int kx = max(-hnx, min(hnx, kx_raw));
+    const int ky = max(-hny, min(hny, ky_raw));
+
+    const double x = lshift + static_cast<double>(kx) * pixsize_x;
+    const double y = mshift + static_cast<double>(ky) * pixsize_y;
+    const double xsq = x * x;
+    const double ysq = y * y;
+    const double tmp = 1.0 - xsq - ysq;
+
+    double nm1 = 0.0;
+    double fct = 0.0;
+    if (tmp >= 0.0) {
+        nm1 = (-xsq - ysq) / (sqrt(tmp) + 1.0);
+        const double v_arg = (nm1 + nshift) * dw;
+        double sum_c = 0.0;
+        for (int i = 0; i < n_cor; ++i) {
+            sum_c += cor_wgtpsi[i] * cos(cor_x[i] * v_arg);
+        }
+        fct = 1.0 / sum_c;
+        if (divide_by_n != 0) {
+            fct /= (nm1 + 1.0);
+        }
+    } else if (divide_by_n == 0) {
+        const double v_arg = (-sqrt(-tmp) - 1.0 + nshift) * dw;
+        double sum_c = 0.0;
+        for (int i = 0; i < n_cor; ++i) {
+            sum_c += cor_wgtpsi[i] * cos(cor_x[i] * v_arg);
+        }
+        fct = 1.0 / sum_c;
+    }
+
+    const size_t plane_stride = static_cast<size_t>(grid_nu) * static_cast<size_t>(nv);
+    const size_t pix_off = static_cast<size_t>(ix) * static_cast<size_t>(nv) + static_cast<size_t>(jx);
+    const size_t t_base = static_cast<size_t>(t_local) * static_cast<size_t>(nplanes) * plane_stride + pix_off;
+
+    float acc = 0.0f;
+    const double nm1_shift = nm1 + nshift;
+    for (int p0 = 0; p0 < nplanes; ++p0) {
+        float s = 0.0f;
+        float c = 1.0f;
+        if (tmp > 0.0) {
+            const double w_plane = wmin + static_cast<double>(p0) * dw;
+            const double phs = -w_plane * nm1_shift;
+            const float ang = kTwoPiF * static_cast<float>(phs - floor(phs));
+            __sincosf(ang, &s, &c);
+        }
+        const float2 g = plane_grid[t_base + static_cast<size_t>(p0) * plane_stride];
+        acc += g.x * c - g.y * s;
+    }
+
+    const float snap_scale = (use_snapshot_norm != 0 && divide_by_n != 0)
+        ? (1.0f / static_cast<float>(n_valid))
+        : 1.0f;
+    const float val = acc * static_cast<float>(fct) * snap_scale;
+
+    if (rgrid_nv_nu != nullptr) {
+        rgrid_nv_nu[(static_cast<size_t>(t_local) * static_cast<size_t>(nv) + static_cast<size_t>(jx)) * static_cast<size_t>(grid_nu) + static_cast<size_t>(ix)] = val;
+    }
+
+    if (dirty_out != nullptr) {
+        const int x_out = kx_raw + hnx;
+        const int y_out = ky_raw + hny;
+        if (x_out >= 0 && x_out < nxdirty && y_out >= 0 && y_out < nydirty) {
+            float dval = val;
+            if (cfu != nullptr && cfv != nullptr) {
+                const int icfu = (kx_raw < 0) ? -kx_raw : kx_raw;
+                const int icfv = (ky_raw < 0) ? -ky_raw : ky_raw;
+                dval *= cfu[icfu] * cfv[icfv];
+            }
+            // Note: cp.fft.ifft2 divided by (grid_nu*nv), whereas vis2dirty unnormalised FFT
+            // matches grid_nu*nv * val; Wait: vis2grid stores F(rgrid) where rgrid already has 1/(nu*nv),
+            // and c2r_imaging multiplies by (nu*nv) in irfft2 (inorm=2 divides by nu*nv? No, irfft2 divides by nu*nv
+            // while vis2dirty does NOT divide by nu*nv — let's match c2r_imaging scale = 1.0 * (grid_nu*nv)!)
+            const float dirty_scale = static_cast<float>(grid_nu) * static_cast<float>(nv);
+            const size_t dst = (static_cast<size_t>(t_start + t_local) * static_cast<size_t>(nydirty) + static_cast<size_t>(y_out)) * static_cast<size_t>(nxdirty) + static_cast<size_t>(x_out);
+            dirty_out[dst] = dval * dirty_scale;
+        }
+    }
+}
+
+
+/**
+ * Batched 1D circular box dilation along v for Fresnel support mask.
+ * Launch geometry: block=(32,8,1), grid=(ceil(nv/32), ceil(grid_nu/8), batch_nt).
+ */
+extern "C" __global__ void ducc_fresnel_dilate_v_batch_kernel(
+    const unsigned char* __restrict__ seed,
+    unsigned char* __restrict__ tmp,
+    int batch_nt,
+    int grid_nu,
+    int nv,
+    int dv_f
+) {
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    const int u = blockIdx.y * blockDim.y + threadIdx.y;
+    const int t_local = blockIdx.z;
+    if (u >= grid_nu || v >= nv || t_local >= batch_nt) {
+        return;
+    }
+    const size_t row = (static_cast<size_t>(t_local) * static_cast<size_t>(grid_nu) + static_cast<size_t>(u)) * static_cast<size_t>(nv);
+    unsigned char hit = 0;
+    for (int dv = -dv_f; dv <= dv_f; ++dv) {
+        int iv = (v - dv) % nv;
+        if (iv < 0) iv += nv;
+        if (seed[row + static_cast<size_t>(iv)] != 0) {
+            hit = 1;
+            break;
+        }
+    }
+    tmp[row + static_cast<size_t>(v)] = hit;
+}
+
+
+/**
+ * Batched Fresnel u-dilation mask + Hermitian half-plane extraction from
+ * ``rfft_hp[batch_nt, nv, u_half]`` into dense ``(nt_out, nv, u_half)`` or
+ * sparse ``(M_active, nt_out)``.
+ * Launch geometry: block=(32,8,1), grid=(ceil(u_half/32), ceil(nv/8), batch_nt).
+ */
+extern "C" __global__ void ducc_extract_hp_batch_kernel(
+    const float2* __restrict__ rfft_hp,
+    const unsigned char* __restrict__ tmp_mask,
+    const int* __restrict__ uv_to_m,
+    float2* __restrict__ out_uv,
+    int t_start,
+    int batch_nt,
+    int nt_out,
+    int grid_nu,
+    int nv,
+    int u_half,
+    int du_f,
+    float uv_threshold,
+    int sparse_output
+) {
+    const int u = blockIdx.x * blockDim.x + threadIdx.x;
+    const int v = blockIdx.y * blockDim.y + threadIdx.y;
+    const int t_local = blockIdx.z;
+    if (u >= u_half || v >= nv || t_local >= batch_nt) {
+        return;
+    }
+
+    const int t = t_start + t_local;
+    const size_t uv_offset = static_cast<size_t>(v) * static_cast<size_t>(u_half) + static_cast<size_t>(u);
+    size_t dst_idx = 0ULL;
+    if (uv_to_m != nullptr) {
+        const int m_idx = uv_to_m[uv_offset];
+        if (m_idx < 0) {
+            if (sparse_output == 0) {
+                out_uv[static_cast<size_t>(t) * static_cast<size_t>(nv) * static_cast<size_t>(u_half) + uv_offset] =
+                    make_float2(0.0f, 0.0f);
+            }
+            return;
+        }
+        if (sparse_output != 0) {
+            dst_idx = static_cast<size_t>(m_idx) * static_cast<size_t>(nt_out) + static_cast<size_t>(t);
+        } else {
+            dst_idx = static_cast<size_t>(t) * static_cast<size_t>(nv) * static_cast<size_t>(u_half) + uv_offset;
+        }
+    } else {
+        dst_idx = static_cast<size_t>(t) * static_cast<size_t>(nv) * static_cast<size_t>(u_half) + uv_offset;
+    }
+
+    bool hit = true;
+    if (tmp_mask != nullptr) {
+        hit = false;
+        const size_t t_mask_base = static_cast<size_t>(t_local) * static_cast<size_t>(grid_nu) * static_cast<size_t>(nv);
+        for (int du = -du_f; du <= du_f; ++du) {
+            int iu = (u - du) % grid_nu;
+            if (iu < 0) iu += grid_nu;
+            if (tmp_mask[t_mask_base + static_cast<size_t>(iu) * static_cast<size_t>(nv) + static_cast<size_t>(v)] != 0) {
+                hit = true;
+                break;
+            }
+        }
+    }
+
+    float2 val = make_float2(0.0f, 0.0f);
+    if (hit) {
+        const float2 raw = rfft_hp[static_cast<size_t>(t_local) * static_cast<size_t>(nv) * static_cast<size_t>(u_half) + uv_offset];
+        const float thr_sq = (uv_threshold > 0.0f) ? (uv_threshold * uv_threshold) : 0.0f;
+        if (isfinite(raw.x) && isfinite(raw.y) && (thr_sq <= 0.0f || (raw.x * raw.x + raw.y * raw.y) > thr_sq)) {
+            val = raw;
+        }
+    }
+    out_uv[dst_idx] = val;
 }

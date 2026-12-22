@@ -196,9 +196,9 @@ def test_wstacked_3d_nufft_high_dm_1deg_offaxis_recovery():
     nm1 = math.sqrt(1.0 - l0 * l0 - m0 * m0) - 1.0
     assert 0.98 <= math.degrees(math.asin(math.hypot(l0, m0))) <= 1.02
 
-    # Expected DUCC fft_order spatial indices
+    # Expected DUCC fft_order spatial indices (flip_v=True North-up negates v_lam)
     expected_ix = dx_pix if dx_pix >= 0 else npix + dx_pix
-    expected_iy = dy_pix if dy_pix >= 0 else npix + dy_pix
+    expected_iy = (-dy_pix) % npix
 
     # Periodic modulation at exact harmonic bin k_harm = 8 (f_spin = 1.25 Hz, P = 0.8 s)
     k_harm = 8

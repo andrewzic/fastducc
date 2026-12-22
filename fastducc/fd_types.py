@@ -121,13 +121,13 @@ class CubeConfig:
     data_column: str = "DATA"
     field_name: Optional[str] = None
     ra_sign: int = -1
-    dec_sign: int = -1
+    dec_sign: int = 1
     epsilon: float = 1e-6
     do_wgridding: bool = True
     nthreads: int = 0
     verbosity: int = 0
     flip_u: bool = False
-    flip_v: bool = False
+    flip_v: bool = True
     flip_w: bool = False
     divide_by_n: bool = True
     sigma_min: float = 1.1

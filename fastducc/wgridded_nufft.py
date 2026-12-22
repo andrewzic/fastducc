@@ -78,6 +78,7 @@ def prepare_visibilities_and_coords(
     dl: float,             # float64
     df: float,             # float64
     c_light: float,        # float64
+    flip_v: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Numba-accelerated multi-channel coordinate generation & DM time shift.
@@ -118,7 +119,7 @@ def prepare_visibilities_and_coords(
                 t_val = times[ir] - t_shift
 
                 u_lam_val = u_m * inv_lam
-                v_lam_val = v_m * inv_lam
+                v_lam_val = (-v_m if flip_v else v_m) * inv_lam
                 w_lam_val = w_m * inv_lam
 
                 om_u = _wrap_pi_numba(two_pi * u_lam_val * dl)
@@ -459,7 +460,7 @@ def wstacked_3d_nufft(
 
     two_pi = 2.0 * math.pi
     omega_u = (two_pi * u_lam * pixsize_rad + math.pi) % two_pi - math.pi
-    omega_v = (two_pi * v_lam * pixsize_rad + math.pi) % two_pi - math.pi
+    omega_v = (two_pi * (-v_lam) * pixsize_rad + math.pi) % two_pi - math.pi
     omega_f = (-two_pi * t_sec * df + math.pi) % two_pi - math.pi
     coords_3d = np.stack([omega_u, omega_v, omega_f], axis=1).astype(np.float64)
 
@@ -567,6 +568,7 @@ def snapshot_wgridder_fft(
             pixsize_y=pixsize_rad,
             epsilon=epsilon,
             do_wgridding=True,
+            flip_v=True,
             nthreads=nthreads,
             dirty=dirty_buf,
         )

@@ -201,7 +201,9 @@ def test_tier1_subband_numba_vs_numpy_parity(mode: str):
     vis_3d, wgt_3d, uvw_3d, freqs_hz = _synthesise_dispersed_pulse(
         n_ant=6, n_chan=32, n_time=40, t_samp_s=0.005, pulse_dm=120.0
     )
-    geom = compute_raster_grid_geometry(npix_x=64, npix_y=64, pixsize_arcsec=60.0, mode=mode)
+    geom = compute_raster_grid_geometry(
+        npix_x=64, npix_y=64, pixsize_arcsec=60.0, mode=mode, do_wgridding=False
+    )
     nv, u_half = int(geom["nv"]), int(geom["u_half"])
     flat_indices = np.arange(nv * u_half, dtype=np.int64)
     uv_to_m = build_uv_to_m_lookup(nv=nv, u_half=u_half, flat_indices=flat_indices, device="cpu")
@@ -280,7 +282,9 @@ def test_tier1_and_tier2_cuda_vs_cpu_parity(mode: str):
     vis_3d, wgt_3d, uvw_3d, freqs_hz = _synthesise_dispersed_pulse(
         n_ant=8, n_chan=32, n_time=48, t_samp_s=0.005, pulse_dm=150.0
     )
-    geom = compute_raster_grid_geometry(npix_x=64, npix_y=64, pixsize_arcsec=60.0, mode=mode)
+    geom = compute_raster_grid_geometry(
+        npix_x=64, npix_y=64, pixsize_arcsec=60.0, mode=mode, do_wgridding=False
+    )
     nv, u_half = int(geom["nv"]), int(geom["u_half"])
     flat_indices = np.arange(nv * u_half, dtype=np.int64)
     uv_to_m = build_uv_to_m_lookup(nv=nv, u_half=u_half, flat_indices=flat_indices, device="cpu")
@@ -369,7 +373,7 @@ def test_scientific_fidelity_subbanded_vs_fullband(source_l_deg: float, source_m
     )
 
     geom = compute_raster_grid_geometry(
-        npix_x=npix, npix_y=npix, pixsize_arcsec=pixsize_arcsec, mode="wgridder"
+        npix_x=npix, npix_y=npix, pixsize_arcsec=pixsize_arcsec, mode="wgridder", do_wgridding=False
     )
     grid_nu = int(geom["grid_nu"])
     nv = int(geom["nv"])

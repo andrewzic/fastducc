@@ -716,7 +716,7 @@ def run_periodicity(args=None) -> str:
         npix_x=npix, npix_y=npix,
         ra0_rad=ra0_rad, dec0_rad=dec0_rad,
         pixscale_rad=dl,
-        ra_sign=-1, dec_sign=-1,
+        ra_sign=-1, dec_sign=1,
         radesys="ICRS", equinox=None
     )
     w3 = WCS(naxis=3)
@@ -794,7 +794,7 @@ def run_periodicity(args=None) -> str:
             args.msname, dets,
             npix_x=npix, npix_y=npix,
             pixsize_x=dl, pixsize_y=dl,
-            flip_u=True, flip_v=True,
+            flip_u=True, flip_v=False,
             field_name=None
         )
 

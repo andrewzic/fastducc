@@ -44,6 +44,8 @@ def build_chunk_active_uv_plan(
     min_uv_distance_m: Optional[float] = None,
     n_freq_samples: int = 16,
     time_stride: int = 4,
+    flip_u: bool = False,
+    flip_v: bool = True,
 ) -> Dict[str, Any]:
     """
     Build a compact chunk-local active UV-cell coordinate table on the Hermitian
@@ -78,6 +80,10 @@ def build_chunk_active_uv_plan(
         finite &= np.hypot(u_m, v_m) >= float(min_uv_distance_m)
     u_m = u_m[finite]
     v_m = v_m[finite]
+    if flip_u:
+        u_m = -u_m
+    if flip_v:
+        v_m = -v_m
 
     if u_m.size == 0:
         empty_uv = np.zeros((0, 2), dtype=np.int32)
@@ -187,9 +193,11 @@ def iter_chunk_dirty_cubes_direct_raster(
     exact_uvw: bool = True,
     raster_mode: str = "wgridder",
     epsilon: float = 1e-5,
-    do_wgridding: bool = False,
+    do_wgridding: bool = True,
     sigma_min: float = 1.1,
     sigma_max: float = 2.6,
+    flip_u: bool = False,
+    flip_v: bool = True,
     min_valid_channels: int = 24,
     min_valid_bw_frac: float = dedisp.DEFAULT_MIN_VALID_BW_FRAC,
     min_uv_distance_m: Optional[float] = None,
@@ -267,12 +275,16 @@ def iter_chunk_dirty_cubes_direct_raster(
         and nchan > 1
     )
     eff_do_wgridding = bool(do_wgridding)
-    if use_subbanded and eff_do_wgridding:
+    fullband_nsubbands = int(nsubbands)
+    if use_subbanded and eff_do_wgridding and str(raster_mode).strip().lower() in ("wgridder", "ducc_wgridder"):
         logger.info(
-            "Subbanded two-tier direct_raster uses 2D wgridder in Tier 1; "
-            "disabling 3D w-stacking for subbanded pass (use --dedisp-mode fullband for 3D w-gridding)."
+            "W-gridding is enabled; switching direct_raster transient pass from subbanded (2D-only) "
+            "to fullband batched w-gridding (pass --no-wgridding to use 2D subbanded Tier 1)."
         )
-        eff_do_wgridding = False
+        use_subbanded = False
+        fullband_nsubbands = 1
+    elif not use_subbanded and eff_dedisp_mode == "subbanded":
+        fullband_nsubbands = 1
 
     geom = gpu_raster.compute_raster_grid_geometry(
         npix_x=int(npix_x),
@@ -300,6 +312,13 @@ def iter_chunk_dirty_cubes_direct_raster(
         sigma_max=float(sigma_max),
     )
 
+    direct_3d_dirty = (
+        eff_device == "cuda"
+        and not use_subbanded
+        and eff_do_wgridding
+        and str(raster_mode).strip().lower() in ("wgridder", "ducc_wgridder")
+    )
+
     if eff_device == "cuda":
         t0_gpu = time.time()
         with cp.cuda.Device(int(device_id)):
@@ -308,13 +327,17 @@ def iter_chunk_dirty_cubes_direct_raster(
             d_uvw = cp.ascontiguousarray(cp.asarray(uvw_3d, dtype=np.float64))
             d_cfu = cp.asarray(cfu_host, dtype=cp.float32) if cfu_host is not None else None
             d_cfv = cp.asarray(cfv_host, dtype=cp.float32) if cfv_host is not None else None
-            ws = gpu_c2r.HalfPlaneC2RWorkspace.create(
-                max_batch=max(1, min(int(c2r_batch_size), max(1, nt))),
-                nv=nv,
-                nu=grid_nu,
-                ny=int(npix_y),
-                nx=int(npix_x),
-                device_id=int(device_id),
+            ws = (
+                None
+                if direct_3d_dirty
+                else gpu_c2r.HalfPlaneC2RWorkspace.create(
+                    max_batch=max(1, min(int(c2r_batch_size), max(1, nt))),
+                    nv=nv,
+                    nu=grid_nu,
+                    ny=int(npix_y),
+                    nx=int(npix_x),
+                    device_id=int(device_id),
+                )
             )
         try:
             if use_subbanded:
@@ -348,6 +371,8 @@ def iter_chunk_dirty_cubes_direct_raster(
                     pix_rad=eff_pix_rad,
                     pad_radius=eff_pad,
                     min_uv_distance_m=min_uv_distance_m,
+                    flip_u=bool(flip_u),
+                    flip_v=bool(flip_v),
                 )
                 m_active = int(active_plan["m_total"])
                 if m_active == 0:
@@ -399,6 +424,8 @@ def iter_chunk_dirty_cubes_direct_raster(
                             epsilon=float(epsilon),
                             sigma_min=float(sigma_min),
                             sigma_max=float(sigma_max),
+                            flip_u=bool(flip_u),
+                            flip_v=bool(flip_v),
                             min_valid_channels=int(min_valid_channels),
                             min_uv_distance_m=min_uv_distance_m,
                             uv_to_m=d_uv_to_m,
@@ -448,47 +475,84 @@ def iter_chunk_dirty_cubes_direct_raster(
             else:
                 for dm_val in dm_list:
                     with cp.cuda.Device(int(device_id)):
-                        d_uv_half = gpu_raster.dedisperse_and_rasterise_chunk_gpu(
-                            d_vis,
-                            d_wgt,
-                            d_uvw,
-                            chan_freq,
-                            nt_out=nt,
-                            dm=float(dm_val),
-                            dt=float(dt),
-                            align_to=align_to,
-                            collapse_channels=bool(collapse_channels),
-                            nsubbands=int(nsubbands),
-                            exact_uvw=bool(exact_uvw),
-                            npix_x=int(npix_x),
-                            npix_y=int(npix_y),
-                            pix_rad=eff_pix_rad,
-                            grid_nu=grid_nu,
-                            nv=nv,
-                            mode=str(raster_mode),
-                            epsilon=float(epsilon),
-                            do_wgridding=eff_do_wgridding,
-                            sigma_min=float(sigma_min),
-                            sigma_max=float(sigma_max),
-                            min_valid_channels=int(min_valid_channels),
-                            min_uv_distance_m=min_uv_distance_m,
-                            uv_threshold=float(uv_threshold),
-                            return_sparse=False,
-                            return_host=False,
-                        )
-                        cube = gpu_c2r.halfplane_grid_to_dirty_cube_gpu(
-                            d_uv_half,
-                            grid_nu=grid_nu,
-                            npix_y=int(npix_y),
-                            npix_x=int(npix_x),
-                            corfunc_u=d_cfu,
-                            corfunc_v=d_cfv,
-                            c2r_batch_size=int(c2r_batch_size),
-                            workspace=ws,
-                            device_id=int(device_id),
-                            return_host=not bool(return_device),
-                        )
-                        del d_uv_half
+                        if direct_3d_dirty:
+                            cube = gpu_raster.dedisperse_and_rasterise_chunk_gpu(
+                                d_vis,
+                                d_wgt,
+                                d_uvw,
+                                chan_freq,
+                                nt_out=nt,
+                                dm=float(dm_val),
+                                dt=float(dt),
+                                align_to=align_to,
+                                collapse_channels=bool(collapse_channels),
+                                nsubbands=int(fullband_nsubbands),
+                                exact_uvw=bool(exact_uvw),
+                                npix_x=int(npix_x),
+                                npix_y=int(npix_y),
+                                pix_rad=eff_pix_rad,
+                                grid_nu=grid_nu,
+                                nv=nv,
+                                mode=str(raster_mode),
+                                epsilon=float(epsilon),
+                                do_wgridding=True,
+                                sigma_min=float(sigma_min),
+                                sigma_max=float(sigma_max),
+                                flip_u=bool(flip_u),
+                                flip_v=bool(flip_v),
+                                min_valid_channels=int(min_valid_channels),
+                                min_uv_distance_m=min_uv_distance_m,
+                                uv_threshold=float(uv_threshold),
+                                return_sparse=False,
+                                return_host=not bool(return_device),
+                                return_dirty=True,
+                                d_cfu=d_cfu,
+                                d_cfv=d_cfv,
+                            )
+                        else:
+                            d_uv_half = gpu_raster.dedisperse_and_rasterise_chunk_gpu(
+                                d_vis,
+                                d_wgt,
+                                d_uvw,
+                                chan_freq,
+                                nt_out=nt,
+                                dm=float(dm_val),
+                                dt=float(dt),
+                                align_to=align_to,
+                                collapse_channels=bool(collapse_channels),
+                                nsubbands=int(fullband_nsubbands),
+                                exact_uvw=bool(exact_uvw),
+                                npix_x=int(npix_x),
+                                npix_y=int(npix_y),
+                                pix_rad=eff_pix_rad,
+                                grid_nu=grid_nu,
+                                nv=nv,
+                                mode=str(raster_mode),
+                                epsilon=float(epsilon),
+                                do_wgridding=eff_do_wgridding,
+                                sigma_min=float(sigma_min),
+                                sigma_max=float(sigma_max),
+                                flip_u=bool(flip_u),
+                                flip_v=bool(flip_v),
+                                min_valid_channels=int(min_valid_channels),
+                                min_uv_distance_m=min_uv_distance_m,
+                                uv_threshold=float(uv_threshold),
+                                return_sparse=False,
+                                return_host=False,
+                            )
+                            cube = gpu_c2r.halfplane_grid_to_dirty_cube_gpu(
+                                d_uv_half,
+                                grid_nu=grid_nu,
+                                npix_y=int(npix_y),
+                                npix_x=int(npix_x),
+                                corfunc_u=d_cfu,
+                                corfunc_v=d_cfv,
+                                c2r_batch_size=int(c2r_batch_size),
+                                workspace=ws,
+                                device_id=int(device_id),
+                                return_host=not bool(return_device),
+                            )
+                            del d_uv_half
                         total_delays = (
                             dedisp.get_dm_delays(chan_freq, float(dm_val), float(dt), align_to=align_to)
                             if float(dm_val) != 0.0
@@ -506,7 +570,8 @@ def iter_chunk_dirty_cubes_direct_raster(
                         )
                     yield dm_val, cube
         finally:
-            ws.release()
+            if ws is not None:
+                ws.release()
             del d_vis, d_wgt, d_uvw, d_cfu, d_cfv
             logger.debug(
                 "[GPU Transient] Finished chunk nt=%d across %d DM(s) in %.2fs",
@@ -548,6 +613,8 @@ def iter_chunk_dirty_cubes_direct_raster(
             pix_rad=eff_pix_rad,
             pad_radius=eff_pad,
             min_uv_distance_m=min_uv_distance_m,
+            flip_u=bool(flip_u),
+            flip_v=bool(flip_v),
         )
         m_active = int(active_plan["m_total"])
         if m_active == 0:
@@ -587,6 +654,8 @@ def iter_chunk_dirty_cubes_direct_raster(
                 epsilon=float(epsilon),
                 sigma_min=float(sigma_min),
                 sigma_max=float(sigma_max),
+                flip_u=bool(flip_u),
+                flip_v=bool(flip_v),
                 min_valid_channels=int(min_valid_channels),
                 min_uv_distance_m=min_uv_distance_m,
                 uv_to_m=uv_to_m,
@@ -634,7 +703,7 @@ def iter_chunk_dirty_cubes_direct_raster(
                 dt=float(dt),
                 align_to=align_to,
                 collapse_channels=bool(collapse_channels),
-                nsubbands=int(nsubbands),
+                nsubbands=int(fullband_nsubbands),
                 exact_uvw=bool(exact_uvw),
                 npix_x=int(npix_x),
                 npix_y=int(npix_y),
@@ -646,6 +715,8 @@ def iter_chunk_dirty_cubes_direct_raster(
                 do_wgridding=eff_do_wgridding,
                 sigma_min=float(sigma_min),
                 sigma_max=float(sigma_max),
+                flip_u=bool(flip_u),
+                flip_v=bool(flip_v),
                 min_valid_channels=int(min_valid_channels),
                 min_uv_distance_m=min_uv_distance_m,
                 uv_threshold=float(uv_threshold),

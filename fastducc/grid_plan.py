@@ -42,6 +42,8 @@ def compute_sparse_uv_grid_plan(
     uv_hermitian_half: bool = True,
     n_freq_samples: int = 32,
     min_uv_distance_m: Optional[float] = None,
+    flip_u: bool = False,
+    flip_v: bool = True,
 ) -> Dict[str, Any]:
     """
     Scan antenna baseline geometry from the Measurement Set UVW column and
@@ -137,6 +139,10 @@ def compute_sparse_uv_grid_plan(
 
             u_m = uvw[:, 0]
             v_m = uvw[:, 1]
+            if flip_u:
+                u_m = -u_m
+            if flip_v:
+                v_m = -v_m
 
             if min_uv_distance_m is not None and min_uv_distance_m > 0:
                 dist_m = np.hypot(u_m, v_m)

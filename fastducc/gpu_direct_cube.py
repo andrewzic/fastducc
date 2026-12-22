@@ -1110,6 +1110,8 @@ def _build_common_attrs(
     m_padded: int,
     dedisp_mode: str = "fullband",
     nsubbands: int = 1,
+    do_wgridding: bool = True,
+    flip_v: bool = True,
 ) -> Dict[str, Any]:
     time_info = meta["time_info"]
     return {
@@ -1118,6 +1120,8 @@ def _build_common_attrs(
         "raster_mode": str(mode),
         "dedisp_mode": str(dedisp_mode),
         "nsubbands": int(nsubbands),
+        "do_wgridding": bool(do_wgridding),
+        "flip_v": bool(flip_v),
         "tsamp": float(time_info["dt_nominal"]),
         "t0": float(time_info["grid_times"][0]),
         "du": float(geom["du"]),
@@ -1240,6 +1244,8 @@ def _stream_gpu(
         m_padded=m_padded,
         dedisp_mode=dedisp_mode,
         nsubbands=nsubbands,
+        do_wgridding=bool((wgridder_kwargs or {}).get("do_wgridding", True)),
+        flip_v=bool((wgridder_kwargs or {}).get("flip_v", True)),
     )
 
     with cp.cuda.Device(int(device_id)):
@@ -1926,6 +1932,8 @@ def _stream_cpu(
         m_padded=m_padded,
         dedisp_mode=dedisp_mode,
         nsubbands=nsubbands,
+        do_wgridding=bool((wgridder_kwargs or {}).get("do_wgridding", True)),
+        flip_v=bool((wgridder_kwargs or {}).get("flip_v", True)),
     )
 
     chunks, max_chunk_rows, total_rows = _plan_streaming_chunks(
@@ -2304,7 +2312,7 @@ def stream_ms_to_ragged_csr(
     exact_uvw: bool = True,
     mode: str = "wgridder",
     epsilon: float = 1e-5,
-    do_wgridding: bool = False,
+    do_wgridding: bool = True,
     sigma_min: float = 1.1,
     sigma_max: float = 2.6,
     center_x: float = 0.0,
@@ -2312,7 +2320,7 @@ def stream_ms_to_ragged_csr(
     allow_nshift: bool = True,
     apply_w_phase: bool = True,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     normalise_mode: Optional[str] = None,
@@ -2438,6 +2446,16 @@ def stream_ms_to_ragged_csr(
         raise ValueError(
             f"Unsupported dedisp_mode='{dedisp_mode}'; expected 'subbanded' or 'fullband'."
         )
+    if (
+        eff_dedisp_mode == "subbanded"
+        and bool(do_wgridding)
+        and str(mode).strip().lower() in ("wgridder", "ducc_wgridder")
+    ):
+        logger.info(
+            "W-gridding is enabled; switching stream_ms_to_ragged_csr from subbanded (2D-only) to fullband w-gridding."
+        )
+        eff_dedisp_mode = "fullband"
+        nsubbands = 1
 
     chan_freq = meta["chan_freq"]
     dt_nominal = float(meta["time_info"]["dt_nominal"])
@@ -2622,6 +2640,7 @@ def iter_ms_to_ragged_csr_subbanded(
     exact_uvw: bool = True,
     mode: str = "wgridder",
     epsilon: float = 1e-5,
+    do_wgridding: bool = True,
     sigma_min: float = 1.1,
     sigma_max: float = 2.6,
     center_x: float = 0.0,
@@ -2629,7 +2648,7 @@ def iter_ms_to_ragged_csr_subbanded(
     allow_nshift: bool = True,
     apply_w_phase: bool = True,
     flip_u: bool = False,
-    flip_v: bool = False,
+    flip_v: bool = True,
     flip_w: bool = False,
     divide_by_n: bool = True,
     normalise_mode: Optional[str] = None,
@@ -2667,6 +2686,78 @@ def iter_ms_to_ragged_csr_subbanded(
     idx_list = list(range(len(dm_list))) if dm_indices is None else [int(i) for i in dm_indices]
     if len(idx_list) != len(dm_list):
         raise ValueError("dm_indices length must match dm_trials length.")
+
+    if bool(do_wgridding) and str(mode).strip().lower() in ("wgridder", "ducc_wgridder"):
+        logger.info(
+            "W-gridding is enabled; delegating %d DM trial(s) from subbanded (2D-only) "
+            "to fullband batched w-gridding.",
+            len(dm_list),
+        )
+        for dm_idx_i, dm_val in zip(idx_list, dm_list):
+            res = stream_ms_to_ragged_csr(
+                msname,
+                start_time_idx=start_time_idx,
+                end_time_idx=end_time_idx,
+                start_time=start_time,
+                end_time=end_time,
+                time_step=time_step,
+                time_tolerance=time_tolerance,
+                max_blank_factor=max_blank_factor,
+                regularize_time=regularize_time,
+                sync_tolerance=sync_tolerance,
+                shift_method=shift_method,
+                shift_domain=shift_domain,
+                spw=spw,
+                chan_sel=chan_sel,
+                data_column=data_column,
+                corr_mode=corr_mode,
+                single_pol=single_pol,
+                basis=basis,
+                average_correlations=average_correlations,
+                corr_index=corr_index,
+                use_weight_spectrum=use_weight_spectrum,
+                field_name=field_name,
+                npix_x=npix_x,
+                npix_y=npix_y,
+                pixsize_arcsec=pixsize_arcsec,
+                pix_rad=pix_rad,
+                grid_nu=grid_nu,
+                nv=nv,
+                dm=float(dm_val),
+                dedisp_mode="fullband",
+                align_to=align_to,
+                collapse_channels=False,
+                nsubbands=1,
+                exact_uvw=exact_uvw,
+                mode=mode,
+                epsilon=epsilon,
+                do_wgridding=True,
+                sigma_min=sigma_min,
+                sigma_max=sigma_max,
+                center_x=center_x,
+                center_y=center_y,
+                allow_nshift=allow_nshift,
+                apply_w_phase=apply_w_phase,
+                flip_u=flip_u,
+                flip_v=flip_v,
+                flip_w=flip_w,
+                divide_by_n=divide_by_n,
+                normalise_mode=normalise_mode,
+                oversample=oversample,
+                supp=supp,
+                min_valid_channels=min_valid_channels,
+                min_uv_distance_m=min_uv_distance_m,
+                uv_threshold=uv_threshold,
+                row_chunk_size=row_chunk_size,
+                sparse_grid_plan=sparse_grid_plan,
+                active_only=active_only,
+                device=device,
+                device_id=device_id,
+                return_csr_matrix=return_csr_matrix,
+                use_numba=use_numba,
+            )
+            yield int(dm_idx_i), float(dm_val), res
+        return
 
     t_wall0 = time.time()
     eff_device = _resolve_device(device)
