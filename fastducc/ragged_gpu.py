@@ -313,6 +313,86 @@ extern "C" __global__ void scatter_fragment_to_csr_kernel(
         d_vis_times[dst_off + j] = d_f_times[src_off + j];
     }
 }
+
+extern "C" __global__ void scatter_fragment_vis_to_csr_kernel(
+    const unsigned int* __restrict__ d_c_idx,
+    const unsigned short* __restrict__ d_c_cnt,
+    const unsigned long long* __restrict__ d_src_offsets,
+    const float2* __restrict__ d_f_vis,
+    const int* __restrict__ d_cell_to_active,
+    unsigned long long* __restrict__ d_write_heads,
+    float2* __restrict__ d_vis_data,
+    int n_act
+) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int i = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    if (i >= n_act) {
+        return;
+    }
+
+    const unsigned int m = d_c_idx[i];
+    const int act_idx = d_cell_to_active[m];
+    if (act_idx < 0) {
+        return;
+    }
+
+    const unsigned long long cnt = static_cast<unsigned long long>(d_c_cnt[i]);
+    if (cnt == 0ULL) {
+        return;
+    }
+
+    const unsigned long long src_off = d_src_offsets[i];
+    unsigned long long old_head = 0ULL;
+    if (lane == 0) {
+        old_head = atomicAdd(&d_write_heads[act_idx], cnt);
+    }
+    const unsigned long long dst_off = __shfl_sync(0xffffffffu, old_head, 0);
+
+    for (unsigned long long j = static_cast<unsigned long long>(lane); j < cnt; j += 32ULL) {
+        d_vis_data[dst_off + j] = d_f_vis[src_off + j];
+    }
+}
+
+extern "C" __global__ void scatter_fragment_times_to_csr_kernel(
+    const unsigned int* __restrict__ d_c_idx,
+    const unsigned short* __restrict__ d_c_cnt,
+    const unsigned long long* __restrict__ d_src_offsets,
+    const double* __restrict__ d_f_times,
+    const int* __restrict__ d_cell_to_active,
+    unsigned long long* __restrict__ d_write_heads,
+    double* __restrict__ d_vis_times,
+    int n_act
+) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int i = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    if (i >= n_act) {
+        return;
+    }
+
+    const unsigned int m = d_c_idx[i];
+    const int act_idx = d_cell_to_active[m];
+    if (act_idx < 0) {
+        return;
+    }
+
+    const unsigned long long cnt = static_cast<unsigned long long>(d_c_cnt[i]);
+    if (cnt == 0ULL) {
+        return;
+    }
+
+    const unsigned long long src_off = d_src_offsets[i];
+    unsigned long long old_head = 0ULL;
+    if (lane == 0) {
+        old_head = atomicAdd(&d_write_heads[act_idx], cnt);
+    }
+    const unsigned long long dst_off = __shfl_sync(0xffffffffu, old_head, 0);
+
+    for (unsigned long long j = static_cast<unsigned long long>(lane); j < cnt; j += 32ULL) {
+        d_vis_times[dst_off + j] = d_f_times[src_off + j];
+    }
+}
 """
 
 _MODULE_CACHE: Dict[int, Any] = {}
@@ -672,6 +752,42 @@ def _scatter_one_fragment_gpu(
     )
 
 
+def _scatter_one_fragment_field_gpu(
+    mod: Any,
+    kernel_name: str,
+    d_c_idx: Any,
+    d_c_cnt: Any,
+    d_f_src: Any,
+    d_cell_to_active: Any,
+    d_write_heads: Any,
+    d_dst: Any,
+) -> None:
+    """Scatter a single fragment field (visibilities or timestamps) into a global CSR array."""
+    n_act = int(d_c_idx.size)
+    if n_act == 0 or int(d_f_src.size) == 0:
+        return
+
+    d_cnt_u64 = d_c_cnt.astype(cp.uint64)
+    d_src_offsets = cp.cumsum(d_cnt_u64, dtype=cp.uint64) - d_cnt_u64
+
+    scatter_kernel = mod.get_function(kernel_name)
+    blocks = (n_act + _WARPS_PER_BLOCK - 1) // _WARPS_PER_BLOCK
+    scatter_kernel(
+        (blocks,),
+        (_BLOCK_THREADS,),
+        (
+            d_c_idx,
+            d_c_cnt,
+            d_src_offsets,
+            d_f_src,
+            d_cell_to_active,
+            d_write_heads,
+            d_dst,
+            np.int32(n_act),
+        ),
+    )
+
+
 def _write_store_from_gpu(
     store_dir: str,
     d_cell_offsets: Any,
@@ -789,10 +905,17 @@ def consolidate_device_chunks_to_gpu_store(
     active_only: bool = True,
     store_dir: Optional[str] = None,
     attrs: Optional[Dict[str, Any]] = None,
+    consume_chunks: bool = False,
 ) -> Any:
     """
     Consolidate an ordered sequence of ragged chunk fragments on GPU into a
     global CSR store.
+
+    When ``consume_chunks=True``, consolidation runs in two field passes
+    (``vis_data`` then ``vis_times``), dropping each fragment array immediately
+    after scattering and reclaiming unused CuPy pool blocks between passes so
+    peak VRAM is reduced from ``4 * nnz * 8 B`` to ``3 * nnz * 8 B``. If
+    ``device_chunks`` is a ``list``, it is cleared in place.
 
     Returns a :class:`RaggedDGAStore` when ``store_dir`` is provided, or a dict
     of GPU CuPy arrays (``cell_offsets``, ``cell_uv``, ``vis_data``, ``vis_times``,
@@ -806,7 +929,10 @@ def consolidate_device_chunks_to_gpu_store(
     d_sparse_uv = _normalise_sparse_plan_uv(sparse_plan_uv)
     m_padded = int(d_sparse_uv.shape[0])
 
-    chunks_list = [_unpack_chunk_entry(ch) for ch in device_chunks]
+    chunks_list = [list(_unpack_chunk_entry(ch)) for ch in device_chunks]
+    if consume_chunks and isinstance(device_chunks, list):
+        device_chunks.clear()
+
     d_counts_per_cell = cp.zeros(m_padded, dtype=cp.uint64)
     d_oob_flag = cp.zeros(1, dtype=cp.int32)
 
@@ -830,27 +956,79 @@ def consolidate_device_chunks_to_gpu_store(
     d_cell_offsets = layout["cell_offsets"]
     d_cell_uv = layout["cell_uv"]
     d_cell_to_active = layout["cell_to_active"]
+    del d_counts_per_cell, d_oob_flag, d_sparse_uv
 
-    d_vis_data = cp.empty(nnz_total, dtype=cp.complex64)
-    d_vis_times = cp.empty(nnz_total, dtype=cp.float64)
-    d_write_heads = d_cell_offsets[:-1].copy() if m_active > 0 else cp.empty(0, dtype=cp.uint64)
+    if consume_chunks:
+        cp.cuda.get_current_stream().synchronize()
+        cp.get_default_memory_pool().free_all_blocks()
 
-    for d_c_idx, d_c_cnt, d_f_vis, d_f_times in chunks_list:
-        _scatter_one_fragment_gpu(
-            mod,
-            d_c_idx,
-            d_c_cnt,
-            d_f_vis,
-            d_f_times,
-            d_cell_to_active,
-            d_write_heads,
-            d_vis_data,
-            d_vis_times,
-        )
+        # Pass 1: scatter complex64 visibilities, releasing per-chunk vis buffers immediately
+        d_vis_data = cp.empty(nnz_total, dtype=cp.complex64)
+        d_write_heads = d_cell_offsets[:-1].copy() if m_active > 0 else cp.empty(0, dtype=cp.uint64)
+        for entry in chunks_list:
+            _scatter_one_fragment_field_gpu(
+                mod,
+                "scatter_fragment_vis_to_csr_kernel",
+                entry[0],
+                entry[1],
+                entry[2],
+                d_cell_to_active,
+                d_write_heads,
+                d_vis_data,
+            )
+            entry[2] = None
 
-    if m_active > 0 and nnz_total > 0:
-        if not bool(cp.all(d_write_heads == d_cell_offsets[1:]).item()):
-            raise RuntimeError("GPU CSR consolidation write-head mismatch against cell_offsets.")
+        if m_active > 0 and nnz_total > 0:
+            if not bool(cp.all(d_write_heads == d_cell_offsets[1:]).item()):
+                raise RuntimeError("GPU CSR consolidation vis write-head mismatch against cell_offsets.")
+
+        cp.cuda.get_current_stream().synchronize()
+        cp.get_default_memory_pool().free_all_blocks()
+
+        # Pass 2: scatter float64 timestamps, releasing remaining fragment buffers immediately
+        d_vis_times = cp.empty(nnz_total, dtype=cp.float64)
+        d_write_heads = d_cell_offsets[:-1].copy() if m_active > 0 else cp.empty(0, dtype=cp.uint64)
+        for entry in chunks_list:
+            _scatter_one_fragment_field_gpu(
+                mod,
+                "scatter_fragment_times_to_csr_kernel",
+                entry[0],
+                entry[1],
+                entry[3],
+                d_cell_to_active,
+                d_write_heads,
+                d_vis_times,
+            )
+            entry.clear()
+
+        if m_active > 0 and nnz_total > 0:
+            if not bool(cp.all(d_write_heads == d_cell_offsets[1:]).item()):
+                raise RuntimeError("GPU CSR consolidation time write-head mismatch against cell_offsets.")
+
+        del chunks_list, d_write_heads, d_cell_to_active
+        cp.cuda.get_current_stream().synchronize()
+        cp.get_default_memory_pool().free_all_blocks()
+    else:
+        d_vis_data = cp.empty(nnz_total, dtype=cp.complex64)
+        d_vis_times = cp.empty(nnz_total, dtype=cp.float64)
+        d_write_heads = d_cell_offsets[:-1].copy() if m_active > 0 else cp.empty(0, dtype=cp.uint64)
+
+        for d_c_idx, d_c_cnt, d_f_vis, d_f_times in chunks_list:
+            _scatter_one_fragment_gpu(
+                mod,
+                d_c_idx,
+                d_c_cnt,
+                d_f_vis,
+                d_f_times,
+                d_cell_to_active,
+                d_write_heads,
+                d_vis_data,
+                d_vis_times,
+            )
+
+        if m_active > 0 and nnz_total > 0:
+            if not bool(cp.all(d_write_heads == d_cell_offsets[1:]).item()):
+                raise RuntimeError("GPU CSR consolidation write-head mismatch against cell_offsets.")
 
     if store_dir is not None:
         _write_store_from_gpu(

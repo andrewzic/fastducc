@@ -1052,3 +1052,56 @@ def test_wgridder_cpu_gpu_and_ducc_vis2grid_parity():
         )
         assert _rel_l2_error(gpu_3d, ref_3d_hp) < 1e-5
         assert _rel_l2_error(gpu_3d, cpu_3d) < 1e-6
+
+
+@pytest.mark.skipif(not is_cuda_available(), reason="CUDA required for GPU CSR consolidation test")
+def test_consolidate_device_chunks_consume_chunks_parity():
+    """Two-pass consume_chunks=True consolidation must match single-pass output bit-for-bit."""
+    from fastducc.ragged_gpu import consolidate_device_chunks_to_gpu_store
+
+    rng = np.random.default_rng(20261223)
+    m_padded = 64
+    sparse_uv = np.column_stack(
+        [np.arange(m_padded, dtype=np.int32), np.arange(m_padded, dtype=np.int32) * 2]
+    )
+
+    host_chunks = []
+    for c in range(4):
+        idx = np.sort(rng.choice(m_padded, size=20, replace=False)).astype(np.uint32)
+        cnt = rng.integers(1, 12, size=idx.size, dtype=np.uint16)
+        nnz_c = int(cnt.sum())
+        vis = (
+            rng.standard_normal(nnz_c).astype(np.float32)
+            + 1j * rng.standard_normal(nnz_c).astype(np.float32)
+        ).astype(np.complex64)
+        times = (c * 100.0 + rng.uniform(0.0, 50.0, size=nnz_c)).astype(np.float64)
+        host_chunks.append((idx, cnt, vis, times))
+
+    dev_ref = [
+        (cp.asarray(ci), cp.asarray(cc), cp.asarray(vd), cp.asarray(vt))
+        for ci, cc, vd, vt in host_chunks
+    ]
+    dev_consume = [
+        (cp.asarray(ci), cp.asarray(cc), cp.asarray(vd), cp.asarray(vt))
+        for ci, cc, vd, vt in host_chunks
+    ]
+
+    ref = consolidate_device_chunks_to_gpu_store(
+        device_chunks=dev_ref,
+        sparse_plan_uv=cp.asarray(sparse_uv),
+        active_only=True,
+        consume_chunks=False,
+    )
+    out = consolidate_device_chunks_to_gpu_store(
+        device_chunks=dev_consume,
+        sparse_plan_uv=cp.asarray(sparse_uv),
+        active_only=True,
+        consume_chunks=True,
+    )
+
+    assert len(dev_ref) == 4
+    assert len(dev_consume) == 0
+    np.testing.assert_array_equal(cp.asnumpy(out["cell_offsets"]), cp.asnumpy(ref["cell_offsets"]))
+    np.testing.assert_array_equal(cp.asnumpy(out["cell_uv"]), cp.asnumpy(ref["cell_uv"]))
+    np.testing.assert_array_equal(cp.asnumpy(out["vis_data"]), cp.asnumpy(ref["vis_data"]))
+    np.testing.assert_array_equal(cp.asnumpy(out["vis_times"]), cp.asnumpy(ref["vis_times"]))

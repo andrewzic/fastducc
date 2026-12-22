@@ -1695,12 +1695,15 @@ def _stream_gpu(
 
         # 3. Consolidate completely in VRAM (zero intermediate .csr.bin files)
         t_cons0 = time.time()
+        cp.cuda.get_current_stream().synchronize()
+        cp.get_default_memory_pool().free_all_blocks()
         gpu_dict = consolidate_device_chunks_to_gpu_store(
             device_chunks=device_chunks,
             sparse_plan_uv=d_sparse_uv,
             active_only=bool(active_only),
             store_dir=None,
             attrs=common_attrs,
+            consume_chunks=True,
         )
         del device_chunks, d_sparse_uv
 
@@ -3311,6 +3314,7 @@ def iter_ms_to_ragged_csr_subbanded(
                         active_only=bool(active_only),
                         store_dir=None,
                         attrs=common_attrs,
+                        consume_chunks=True,
                     )
                     del dev_chunks_j
                     out_attrs = dict(gpu_dict["attrs"])
