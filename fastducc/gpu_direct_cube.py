@@ -1340,6 +1340,12 @@ def _stream_gpu(
         d_sparse_uv = cp.asarray(sparse_plan_uv_host, dtype=cp.int32)
 
         device_chunks: List[Tuple[Any, Any, Any, Any]] = []
+        # Dedicated CuPy pools prevent fragment vis/time/meta allocations from sharing
+        # buddy-allocator arenas with streaming scratch or each other, allowing 100%
+        # cudaFree reclamation between two-pass consolidation stages.
+        chunk_meta_pool = cp.cuda.MemoryPool()
+        chunk_vis_pool = cp.cuda.MemoryPool()
+        chunk_times_pool = cp.cuda.MemoryPool()
         io_wait_s = t_prescan
         gpu_compute_s = 0.0
 
@@ -1500,6 +1506,9 @@ def _stream_gpu(
                 d_t_chunk,
                 threshold=float(uv_threshold),
                 return_host=False,
+                meta_pool=chunk_meta_pool,
+                vis_pool=chunk_vis_pool,
+                times_pool=chunk_times_pool,
             )
             if int(d_v_data.size) > 0:
                 device_chunks.append((d_c_idx, d_c_cnt, d_v_data, d_v_times))
@@ -1697,15 +1706,24 @@ def _stream_gpu(
         t_cons0 = time.time()
         cp.cuda.get_current_stream().synchronize()
         cp.get_default_memory_pool().free_all_blocks()
-        gpu_dict = consolidate_device_chunks_to_gpu_store(
-            device_chunks=device_chunks,
-            sparse_plan_uv=d_sparse_uv,
-            active_only=bool(active_only),
-            store_dir=None,
-            attrs=common_attrs,
-            consume_chunks=True,
-        )
-        del device_chunks, d_sparse_uv
+        try:
+            gpu_dict = consolidate_device_chunks_to_gpu_store(
+                device_chunks=device_chunks,
+                sparse_plan_uv=d_sparse_uv,
+                active_only=bool(active_only),
+                store_dir=None,
+                attrs=common_attrs,
+                consume_chunks=True,
+                meta_pool=chunk_meta_pool,
+                vis_pool=chunk_vis_pool,
+                times_pool=chunk_times_pool,
+            )
+        finally:
+            device_chunks.clear()
+            chunk_vis_pool.free_all_blocks()
+            chunk_times_pool.free_all_blocks()
+            chunk_meta_pool.free_all_blocks()
+        del device_chunks, d_sparse_uv, chunk_vis_pool, chunk_times_pool, chunk_meta_pool
 
         out_attrs = dict(gpu_dict["attrs"])
         m_active = int(out_attrs["m_total"])

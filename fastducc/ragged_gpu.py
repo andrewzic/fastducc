@@ -459,10 +459,18 @@ def _compact_from_counts_gpu(
     nt_chunk: int,
     scatter_fn: Any,
     return_host: bool = True,
+    *,
+    meta_pool: Optional[Any] = None,
+    vis_pool: Optional[Any] = None,
+    times_pool: Optional[Any] = None,
 ) -> Tuple[Any, Any, Any, Any]:
     """
     Identify active cells from per-cell sample counts, compute exclusive CSR
     write offsets, invoke ``scatter_fn``, and optionally copy outputs to host.
+
+    Optional ``meta_pool``, ``vis_pool``, and ``times_pool`` (:class:`cupy.cuda.MemoryPool`)
+    isolate persistent fragment allocations from the default streaming scratch pool
+    so two-pass consolidation can ``cudaFree`` each field's arenas immediately.
     """
     if nt_chunk > _UINT16_MAX:
         raise ValueError(
@@ -471,19 +479,39 @@ def _compact_from_counts_gpu(
     if counts_full.size == 0 or nt_chunk == 0:
         return _empty_csr_arrays(return_host)
 
-    active_m = cp.flatnonzero(counts_full > 0).astype(cp.uint32)
-    n_active = int(active_m.size)
+    active_m_tmp = cp.flatnonzero(counts_full > 0).astype(cp.uint32)
+    n_active = int(active_m_tmp.size)
     if n_active == 0:
         return _empty_csr_arrays(return_host)
 
-    cell_counts = counts_full[active_m].astype(cp.uint16, copy=False)
-    counts_u64 = cell_counts.astype(cp.uint64)
+    cell_counts_tmp = counts_full[active_m_tmp].astype(cp.uint16, copy=False)
+    counts_u64 = cell_counts_tmp.astype(cp.uint64)
     cumsum_u64 = cp.cumsum(counts_u64, dtype=cp.uint64)
     nnz = int(cumsum_u64[-1].item())
     write_offsets = cumsum_u64 - counts_u64
 
-    vis_data = cp.empty(nnz, dtype=cp.complex64)
-    vis_times = cp.empty(nnz, dtype=cp.float64)
+    if meta_pool is not None and not return_host:
+        with cp.cuda.using_allocator(meta_pool.malloc):
+            active_m = cp.empty(n_active, dtype=cp.uint32)
+            cell_counts = cp.empty(n_active, dtype=cp.uint16)
+        active_m[...] = active_m_tmp
+        cell_counts[...] = cell_counts_tmp
+        del active_m_tmp, cell_counts_tmp
+    else:
+        active_m = active_m_tmp
+        cell_counts = cell_counts_tmp
+
+    if vis_pool is not None and not return_host:
+        with cp.cuda.using_allocator(vis_pool.malloc):
+            vis_data = cp.empty(nnz, dtype=cp.complex64)
+    else:
+        vis_data = cp.empty(nnz, dtype=cp.complex64)
+
+    if times_pool is not None and not return_host:
+        with cp.cuda.using_allocator(times_pool.malloc):
+            vis_times = cp.empty(nnz, dtype=cp.float64)
+    else:
+        vis_times = cp.empty(nnz, dtype=cp.float64)
 
     scatter_fn(active_m, write_offsets, vis_data, vis_times, n_active)
 
@@ -502,6 +530,10 @@ def pack_chunk_to_ragged_gpu(
     t_chunk: Any,
     threshold: float = 1e-4,
     return_host: bool = True,
+    *,
+    meta_pool: Optional[Any] = None,
+    vis_pool: Optional[Any] = None,
+    times_pool: Optional[Any] = None,
 ) -> Tuple[Any, Any, Any, Any]:
     """
     Filter ``|V| > threshold`` samples from a 2D chunk ``(M, nt_chunk)`` on CUDA
@@ -558,7 +590,15 @@ def pack_chunk_to_ragged_gpu(
             ),
         )
 
-    return _compact_from_counts_gpu(d_counts_full, nt_chunk, _scatter, return_host=return_host)
+    return _compact_from_counts_gpu(
+        d_counts_full,
+        nt_chunk,
+        _scatter,
+        return_host=return_host,
+        meta_pool=meta_pool,
+        vis_pool=vis_pool,
+        times_pool=times_pool,
+    )
 
 
 def pack_uv_chunk_to_ragged_gpu(
@@ -658,7 +698,15 @@ def pack_uv_chunk_to_ragged_gpu(
             ),
         )
 
-    return _compact_from_counts_gpu(d_counts_full, nt_chunk, _scatter, return_host=return_host)
+    return _compact_from_counts_gpu(
+        d_counts_full,
+        nt_chunk,
+        _scatter,
+        return_host=return_host,
+        meta_pool=meta_pool,
+        vis_pool=vis_pool,
+        times_pool=times_pool,
+    )
 
 
 def _normalise_sparse_plan_uv(sparse_plan_uv: Any) -> Any:
@@ -906,6 +954,9 @@ def consolidate_device_chunks_to_gpu_store(
     store_dir: Optional[str] = None,
     attrs: Optional[Dict[str, Any]] = None,
     consume_chunks: bool = False,
+    meta_pool: Optional[Any] = None,
+    vis_pool: Optional[Any] = None,
+    times_pool: Optional[Any] = None,
 ) -> Any:
     """
     Consolidate an ordered sequence of ragged chunk fragments on GPU into a
@@ -936,7 +987,9 @@ def consolidate_device_chunks_to_gpu_store(
     d_counts_per_cell = cp.zeros(m_padded, dtype=cp.uint64)
     d_oob_flag = cp.zeros(1, dtype=cp.int32)
 
-    for d_c_idx, d_c_cnt, _, _ in chunks_list:
+    for entry in chunks_list:
+        d_c_idx = entry[0]
+        d_c_cnt = entry[1]
         n_act = int(d_c_idx.size)
         if n_act == 0:
             continue
@@ -946,6 +999,7 @@ def consolidate_device_chunks_to_gpu_store(
             (_BLOCK_THREADS,),
             (d_c_idx, d_c_cnt, d_counts_per_cell, np.int32(n_act), np.int32(m_padded), d_oob_flag),
         )
+    entry = d_c_idx = d_c_cnt = None
 
     if int(d_oob_flag[0].item()) != 0:
         raise ValueError(f"Fragment cell_indices exceed sparse_plan_uv length ({m_padded}).")
@@ -983,6 +1037,8 @@ def consolidate_device_chunks_to_gpu_store(
                 raise RuntimeError("GPU CSR consolidation vis write-head mismatch against cell_offsets.")
 
         cp.cuda.get_current_stream().synchronize()
+        if vis_pool is not None:
+            vis_pool.free_all_blocks()
         cp.get_default_memory_pool().free_all_blocks()
 
         # Pass 2: scatter float64 timestamps, releasing remaining fragment buffers immediately
@@ -1005,8 +1061,13 @@ def consolidate_device_chunks_to_gpu_store(
             if not bool(cp.all(d_write_heads == d_cell_offsets[1:]).item()):
                 raise RuntimeError("GPU CSR consolidation time write-head mismatch against cell_offsets.")
 
+        entry = None
         del chunks_list, d_write_heads, d_cell_to_active
         cp.cuda.get_current_stream().synchronize()
+        if times_pool is not None:
+            times_pool.free_all_blocks()
+        if meta_pool is not None:
+            meta_pool.free_all_blocks()
         cp.get_default_memory_pool().free_all_blocks()
     else:
         d_vis_data = cp.empty(nnz_total, dtype=cp.complex64)

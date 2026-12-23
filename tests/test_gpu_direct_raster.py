@@ -1081,10 +1081,25 @@ def test_consolidate_device_chunks_consume_chunks_parity():
         (cp.asarray(ci), cp.asarray(cc), cp.asarray(vd), cp.asarray(vt))
         for ci, cc, vd, vt in host_chunks
     ]
-    dev_consume = [
-        (cp.asarray(ci), cp.asarray(cc), cp.asarray(vd), cp.asarray(vt))
-        for ci, cc, vd, vt in host_chunks
-    ]
+
+    meta_pool = cp.cuda.MemoryPool()
+    vis_pool = cp.cuda.MemoryPool()
+    times_pool = cp.cuda.MemoryPool()
+    dev_consume = []
+    for ci, cc, vd, vt in host_chunks:
+        with cp.cuda.using_allocator(meta_pool.malloc):
+            d_ci = cp.asarray(ci)
+            d_cc = cp.asarray(cc)
+        with cp.cuda.using_allocator(vis_pool.malloc):
+            d_vd = cp.asarray(vd)
+        with cp.cuda.using_allocator(times_pool.malloc):
+            d_vt = cp.asarray(vt)
+        dev_consume.append((d_ci, d_cc, d_vd, d_vt))
+    del d_ci, d_cc, d_vd, d_vt
+
+    assert vis_pool.total_bytes() > 0
+    assert times_pool.total_bytes() > 0
+    assert meta_pool.total_bytes() > 0
 
     ref = consolidate_device_chunks_to_gpu_store(
         device_chunks=dev_ref,
@@ -1097,10 +1112,16 @@ def test_consolidate_device_chunks_consume_chunks_parity():
         sparse_plan_uv=cp.asarray(sparse_uv),
         active_only=True,
         consume_chunks=True,
+        meta_pool=meta_pool,
+        vis_pool=vis_pool,
+        times_pool=times_pool,
     )
 
     assert len(dev_ref) == 4
     assert len(dev_consume) == 0
+    assert vis_pool.total_bytes() == 0
+    assert times_pool.total_bytes() == 0
+    assert meta_pool.total_bytes() == 0
     np.testing.assert_array_equal(cp.asnumpy(out["cell_offsets"]), cp.asnumpy(ref["cell_offsets"]))
     np.testing.assert_array_equal(cp.asnumpy(out["cell_uv"]), cp.asnumpy(ref["cell_uv"]))
     np.testing.assert_array_equal(cp.asnumpy(out["vis_data"]), cp.asnumpy(ref["vis_data"]))
