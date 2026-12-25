@@ -32,6 +32,7 @@ except ImportError:
 from fastducc.fd_types import Config
 from fastducc import candidates, ms_utils, imaging, dedisp
 from fastducc import core as fd_core
+from fastducc import checkpoint as fd_checkpoint
 from fastducc.catalogues import get_psrcat_csv_path, get_racs_vot_path
 
 psrcat_path = get_psrcat_csv_path()
@@ -264,6 +265,28 @@ def build_cli(argv=None):
         type=float,
         default=0.0,
         help='Visibility amplitude threshold applied after gridding in direct_raster mode (default: 0.0).',
+    )
+
+    # --- Checkpointing & resume options ---
+    parser.add_argument(
+        '--resume',
+        action='store_true',
+        default=False,
+        help='Validate checkpoint manifest and resume skipping completed chunks and finalized DMs.',
+    )
+    parser.add_argument(
+        '--finalize-only',
+        dest='finalize_only',
+        action='store_true',
+        default=False,
+        help='Skip the chunk loop entirely; validate manifest, load saved Welford checkpoints, run remaining [Final] DMs, and consolidate.',
+    )
+    parser.add_argument(
+        '--keep-checkpoints',
+        dest='keep_checkpoints',
+        action='store_true',
+        default=False,
+        help='Retain <candidates_dir>/.checkpoints/<ms_base>/ after [Consolidation] succeeds.',
     )
 
     # --- Parallel execution flags ---
@@ -594,6 +617,50 @@ def run_pipeline(args):
     cfg.dm_trials = dm_trials
     cfg.is_dm_search = (args.dm_max > args.dm_min) or (args.dm_list is not None and len(args.dm_list) > 1) or (len(dm_trials) > 1)
 
+    resume = bool(getattr(args, "resume", False))
+    finalize_only = bool(getattr(args, "finalize_only", False))
+    keep_checkpoints = bool(getattr(args, "keep_checkpoints", False))
+    is_resumed = resume or finalize_only
+
+    ckpt = fd_checkpoint.CheckpointStore(candidates_dir, ms_base)
+    manifest = fd_checkpoint.build_manifest_from_args(args, dm_trials=dm_trials, engine=cfg.engine)
+
+    if finalize_only:
+        ckpt.validate_manifest(manifest)
+        logger.info("[Checkpoint] --finalize-only: skipping chunk processing loop and loading Welford checkpoints.")
+        agg_list = ckpt.load_welford_agg_list(dm_trials)
+        if cfg.enable_var:
+            for trial_dm in dm_trials:
+                if ckpt.is_final_dm_done(trial_dm):
+                    logger.info(
+                        "[Checkpoint] Skipping already-finalized DM=%.2f (%s)",
+                        trial_dm,
+                        ckpt.final_dm_marker_path(trial_dm),
+                    )
+                    continue
+                log_memory(f"Before finalise_welford_parallel DM={trial_dm:.2f}")
+                _ = fd_core.finalise_welford_parallel(cfg, agg_list, dm=trial_dm, is_resumed=True)
+                ckpt.mark_final_dm_done(trial_dm)
+                log_memory(f"After finalise_welford_parallel DM={trial_dm:.2f}")
+        for trial_dm in dm_trials:
+            cfg.current_dm = trial_dm
+            if getattr(cfg, "product_format", "hdf5") == "hdf5":
+                fd_core.merge_chunk_candidate_h5s(cfg, dm=trial_dm)
+            fd_core.consolidate_catalogues(cfg)
+        log_memory("After consolidate_chunk_catalogues (Finished)")
+        if not keep_checkpoints:
+            ckpt.cleanup()
+        return
+
+    if resume:
+        if ckpt.has_manifest():
+            ckpt.validate_manifest(manifest)
+        else:
+            logger.info("[Checkpoint] --resume requested but no manifest found; starting fresh and creating manifest.")
+            ckpt.write_manifest(manifest)
+    else:
+        ckpt.write_manifest(manifest)
+
     # Ensure each interior chunk carries a right-hand halo large enough for causal
     # dedispersion delays without inflating VRAM footprint unnecessarily
     chunk_size = max(1, args.chunk_size)
@@ -715,44 +782,81 @@ def run_pipeline(args):
                     )
 
                 try:
-                    with ThreadPoolExecutor(max_workers=1) as io_pool:
-                        s0, e0 = chunk_bounds[0]
-                        next_fut = io_pool.submit(_load_one, s0, e0)
-                        for ci, ((start, end), scan_id_str, nt_core) in enumerate(zip(chunk_bounds, chunk_scan_ids, chunk_nt_cores)):
-                            preloaded = next_fut.result()
-                            if ci + 1 < len(chunk_bounds):
-                                sn, en = chunk_bounds[ci + 1]
-                                next_fut = io_pool.submit(_load_one, sn, en)
+                    pending_indices = [
+                        ci for ci in range(len(chunk_bounds))
+                        if not (resume and ckpt.is_chunk_done(ci))
+                    ]
+                    if resume:
+                        skipped = len(chunk_bounds) - len(pending_indices)
+                        if skipped > 0:
                             logger.info(
-                                "[%s] Chunk %d/%d (%d..%d, core=%d, scan %s) across %d DM trial(s)...",
-                                cfg.device.upper(),
-                                ci + 1,
+                                "[Checkpoint] Resuming: skipping %d/%d already-completed chunk(s).",
+                                skipped,
                                 len(chunk_bounds),
-                                start,
-                                end,
-                                nt_core,
-                                scan_id_str,
-                                len(dm_trials),
                             )
-                            chunk_times = unique_times[start : end + 1]
-                            res = fd_core.process_chunk_task(
-                                cfg,
-                                ms_base,
-                                candidates_dir,
-                                start,
-                                end,
-                                scan_id_str,
-                                chunk_times,
-                                preloaded_data=preloaded,
-                                nt_core=nt_core,
-                            )
-                            times, cube, welford_data = res[0], res[1], res[2]
-                            sid = res[3] if len(res) > 3 else scan_id_str
-                            agg_list.append((times, cube if cfg.save_full_var_lightcurves else None, welford_data, sid))
+                    if pending_indices:
+                        with ThreadPoolExecutor(max_workers=1) as io_pool:
+                            first_ci = pending_indices[0]
+                            s0, e0 = chunk_bounds[first_ci]
+                            next_fut = io_pool.submit(_load_one, s0, e0)
+                            for pos, ci in enumerate(pending_indices):
+                                start, end = chunk_bounds[ci]
+                                scan_id_str = chunk_scan_ids[ci]
+                                nt_core = chunk_nt_cores[ci]
+                                preloaded = next_fut.result()
+                                if pos + 1 < len(pending_indices):
+                                    nci = pending_indices[pos + 1]
+                                    sn, en = chunk_bounds[nci]
+                                    next_fut = io_pool.submit(_load_one, sn, en)
+                                logger.info(
+                                    "[%s] Chunk %d/%d (%d..%d, core=%d, scan %s) across %d DM trial(s)...",
+                                    cfg.device.upper(),
+                                    ci + 1,
+                                    len(chunk_bounds),
+                                    start,
+                                    end,
+                                    nt_core,
+                                    scan_id_str,
+                                    len(dm_trials),
+                                )
+                                chunk_times = unique_times[start : end + 1]
+                                res = fd_core.process_chunk_task(
+                                    cfg,
+                                    ms_base,
+                                    candidates_dir,
+                                    start,
+                                    end,
+                                    scan_id_str,
+                                    chunk_times,
+                                    preloaded_data=preloaded,
+                                    nt_core=nt_core,
+                                )
+                                times, cube, welford_data = res[0], res[1], res[2]
+                                sid = res[3] if len(res) > 3 else scan_id_str
+                                ckpt.save_chunk_result(
+                                    chunk_index=ci,
+                                    row_start=start,
+                                    row_end=end,
+                                    scan_id=sid,
+                                    times=times,
+                                    welford_data=welford_data,
+                                    dm_trials=dm_trials,
+                                    welford_combine_fn=fd_core.welford_combine_aggregates,
+                                )
+                                agg_list.append((times, cube if (cfg.save_full_var_lightcurves and not is_resumed) else None, welford_data, sid))
                 finally:
                     t_io.close()
             else:
-                for (start, end), scan_id_str, nt_core in zip(chunk_bounds, chunk_scan_ids, chunk_nt_cores):
+                for ci, ((start, end), scan_id_str, nt_core) in enumerate(zip(chunk_bounds, chunk_scan_ids, chunk_nt_cores)):
+                    if resume and ckpt.is_chunk_done(ci):
+                        logger.info(
+                            "[Checkpoint] Skipping already-completed chunk %05d (%d..%d, scan %s).",
+                            ci,
+                            start,
+                            end,
+                            scan_id_str,
+                        )
+                        continue
                     logger.info(f"[Serial] Chunk {start}..{end} (core={nt_core}, scan {scan_id_str}) across {len(dm_trials)} DM trials...")
                     chunk_times = unique_times[start:end+1]
                     res = fd_core.process_chunk_task(
@@ -760,7 +864,17 @@ def run_pipeline(args):
                     )
                     times, cube, welford_data = res[0], res[1], res[2]
                     sid = res[3] if len(res) > 3 else scan_id_str
-                    agg_list.append((times, cube if cfg.save_full_var_lightcurves else None, welford_data, sid))
+                    ckpt.save_chunk_result(
+                        chunk_index=ci,
+                        row_start=start,
+                        row_end=end,
+                        scan_id=sid,
+                        times=times,
+                        welford_data=welford_data,
+                        dm_trials=dm_trials,
+                        welford_combine_fn=fd_core.welford_combine_aggregates,
+                    )
+                    agg_list.append((times, cube if (cfg.save_full_var_lightcurves and not is_resumed) else None, welford_data, sid))
             return agg_list
         else:
             # Dask parallel workers execution
@@ -806,10 +920,20 @@ def run_pipeline(args):
             return results
     if args.parallel_mode == 'serial':
         agg_list = _process_chunks()
+        if is_resumed:
+            agg_list = ckpt.load_welford_agg_list(dm_trials)
         if cfg.enable_var:
             for trial_dm in dm_trials:
+                if is_resumed and ckpt.is_final_dm_done(trial_dm):
+                    logger.info(
+                        "[Checkpoint] Skipping already-finalized DM=%.2f (%s)",
+                        trial_dm,
+                        ckpt.final_dm_marker_path(trial_dm),
+                    )
+                    continue
                 log_memory(f"Before finalise_welford_parallel DM={trial_dm:.2f}")
-                _ = fd_core.finalise_welford_parallel(cfg, agg_list, dm=trial_dm)
+                _ = fd_core.finalise_welford_parallel(cfg, agg_list, dm=trial_dm, is_resumed=is_resumed)
+                ckpt.mark_final_dm_done(trial_dm)
                 log_memory(f"After finalise_welford_parallel DM={trial_dm:.2f}")
 
     elif args.parallel_mode in ('dask-local', 'dask-slurm'):
@@ -891,6 +1015,8 @@ def run_pipeline(args):
             fd_core.merge_chunk_candidate_h5s(cfg, dm=trial_dm)
         fd_core.consolidate_catalogues(cfg)
     log_memory("After consolidate_chunk_catalogues (Finished)")
+    if not keep_checkpoints:
+        ckpt.cleanup()
 
 
 def main(argv: list[str] | None = None):

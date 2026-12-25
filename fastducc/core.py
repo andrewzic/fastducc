@@ -92,6 +92,7 @@ def finalise_welford_parallel(
         cfg: Config,
         agg_list: List,
         dm: float | None = None,
+        is_resumed: bool = False,
 ):
     """
     Reduce per-chunk Welford aggregates into a full-observation std-map,
@@ -160,7 +161,9 @@ def finalise_welford_parallel(
     if len(order) > 0:
         all_times = all_times[order]
 
-    if cfg.save_full_var_lightcurves and any(item[1] is not None for item in valid_items):
+    if is_resumed:
+        all_cube = None
+    elif cfg.save_full_var_lightcurves and any(item[1] is not None for item in valid_items):
         cubes_to_stack = [item[1] for item in valid_items if item[1] is not None]
         total_slices = sum(c.shape[0] for c in cubes_to_stack)
         all_cube = np.empty((total_slices, cfg.npix_y, cfg.npix_x), dtype=cubes_to_stack[0].dtype)
@@ -350,12 +353,18 @@ def finalise_welford_parallel(
                     )
 
             if getattr(cfg, "product_format", "hdf5") == "hdf5":
+                if is_resumed and all_cube is None:
+                    logger.info(
+                        "[Final] Resumed/finalize-only run (DM=%.2f): passing all_cube=None to _write_obs_variance_h5() "
+                        "(raw time cube is not checkpointed).",
+                        dm_val,
+                    )
                 _write_obs_variance_h5(
                     cfg=cfg,
                     annotated_var=annotated_var,
                     std_map_full=std_map_full,
                     all_times=all_times,
-                    all_cube=all_cube,
+                    all_cube=None if is_resumed else all_cube,
                     dm_val=dm_val,
                     h5_path=f"{var_root}_obs_candidates.h5",
                 )
