@@ -48,6 +48,12 @@ from fastducc.candidate_tools.regions import write_obs_region_files
 from fastducc.candidate_tools.organization import organize_candidate_outputs
 
 
+def _read_candidate_table(path: str) -> Table:
+    """Read a candidate table from CSV (default) or VOTable when explicitly requested."""
+    fmt = "votable" if str(path).lower().endswith((".vot", ".xml")) else "csv"
+    return Table.read(path, format=fmt)
+
+
 def consolidate_chunk_catalogues(
     *,
     ms_base: str,
@@ -58,7 +64,7 @@ def consolidate_chunk_catalogues(
 ) -> None:
     """
     Consolidate per-chunk catalogues from disk into MS-local `candidates/`,
-    write consolidated CSV+VOT.
+    write consolidated CSV.
     """
     os.makedirs(out_dir, exist_ok=True)
 
@@ -77,17 +83,13 @@ def consolidate_chunk_catalogues(
     t_box_all = _stack_tables_or_empty(box_tables)
 
     var_out_csv = os.path.join(out_dir, f"{ms_base}_variance_all.csv")
-    var_out_vot = os.path.join(out_dir, f"{ms_base}_variance_all.vot")
     t_var_all.write(var_out_csv, format="csv", overwrite=True)
-    t_var_all.write(var_out_vot, format="votable", overwrite=True)
 
     box_out_csv = os.path.join(out_dir, f"{ms_base}_boxcar_all.csv")
-    box_out_vot = os.path.join(out_dir, f"{ms_base}_boxcar_all.vot")
     t_box_all.write(box_out_csv, format="csv", overwrite=True)
-    t_box_all.write(box_out_vot, format="votable", overwrite=True)
 
-    logger.info(f"[Consolidation] Wrote {len(t_var_all)} variance candidates -> {var_out_csv}, {var_out_vot}")
-    logger.info(f"[Consolidation] Wrote {len(t_box_all)} boxcar candidates   -> {box_out_csv}, {box_out_vot}")
+    logger.info(f"[Consolidation] Wrote {len(t_var_all)} variance candidates -> {var_out_csv}")
+    logger.info(f"[Consolidation] Wrote {len(t_box_all)} boxcar candidates   -> {box_out_csv}")
 
     try:
         generate_obs_variance_candidate_products(ms_base=ms_base, candidates_dir=out_dir)
@@ -421,7 +423,6 @@ def aggregate_beam_candidate_tables(
         raise ValueError("kind must be 'boxcar' or 'variance'")
 
     out_csv = None
-    out_vot = None
     for p in vot_files:
         meta = parse_candidate_filename(p, require="all")
         field_name = meta["field"]
@@ -429,7 +430,7 @@ def aggregate_beam_candidate_tables(
         scan_id = meta.get("scan_id", "")
         if not scan_id or (str(scan_id).isdigit() and len(str(scan_id)) != 14):
             try:
-                t_tmp = Table.read(p, format="votable")
+                t_tmp = _read_candidate_table(p)
                 if "scan_id" in t_tmp.colnames and len(t_tmp) > 0:
                     val = str(t_tmp["scan_id"][0]).strip()
                     if val and val not in ("-1", "0", ""):
@@ -445,13 +446,12 @@ def aggregate_beam_candidate_tables(
             scan_id = "1"
         if field_name and sbid and scan_id:
             out_csv = os.path.join(out_dir, f"{field_name}.{sbid}_{scan_id}_{kind}_summary.csv")
-            out_vot = os.path.join(out_dir, f"{field_name}.{sbid}_{scan_id}_{kind}_summary.vot")
             break
 
     rows: List[Dict[str, Any]] = []
     for p in vot_files:
         try:
-            t = Table.read(p, format="votable")
+            t = _read_candidate_table(p)
         except Exception as e:
             logger.warning(f"[Aggregate] Skipping '{p}' (read error: {e})")
             continue
@@ -509,10 +509,8 @@ def aggregate_beam_candidate_tables(
             names.append('width_all')
         names += ['beam_ids', 'beam_all', 'snr_all', 'field', 'sbid', 'scan_ids', 'n_beams', 'n_detections']
         out = Table(names=names)
-        if out_csv: 
+        if out_csv:
             out.write(out_csv, format='csv', overwrite=True)
-        if out_vot: 
-            out.write(out_vot, format='votable', overwrite=True)
         return out
 
     times = np.array([float(r['time_center']) for r in rows], dtype=np.float64)
@@ -697,10 +695,8 @@ def aggregate_beam_candidate_tables(
         colnames.append('width_all')
     colnames += ['beam_ids', 'beam_all', 'snr_all', 'dm_all', 'scan_ids', 'n_beams', 'n_detections']
     event_tab = Table(rows=[[ev.get(c) for c in colnames] for ev in thinned_events], names=colnames)
-    if out_csv: 
+    if out_csv:
         event_tab.write(out_csv, format='csv', overwrite=True)
-    if out_vot: 
-        event_tab.write(out_vot, format='votable', overwrite=True)
 
     super_rows.sort(key=lambda r: float(r.get("max_snr", -np.inf)), reverse=True)
     for i, r in enumerate(super_rows):
@@ -735,16 +731,11 @@ def aggregate_beam_candidate_tables(
 
     try:
         super_csv = out_csv.replace("_summary.csv", "_super_summary.csv") if out_csv else None
-        super_vot = out_vot.replace("_summary.vot", "_super_summary.vot") if out_vot else None
     except Exception:
-        super_csv = None 
-        super_vot = None
+        super_csv = None
     if not super_csv:
         super_csv = os.path.join(out_dir, f"field_{kind}_super_summary.csv")
-    if not super_vot:
-        super_vot = os.path.join(out_dir, f"field_{kind}_super_summary.vot")
     super_tab.write(super_csv, format="csv", overwrite=True)
-    super_tab.write(super_vot, format="votable", overwrite=True)
 
     return event_tab
 
@@ -765,7 +756,7 @@ def aggregate_observation(
     """Discover per-beam candidate tables under obs_root and write a field-level summary."""
     kind = kind.lower().strip()
     if pattern is None:
-        suf = '*_boxcar_all.vot' if kind == 'boxcar' else '*_variance_all.vot'
+        suf = '*_boxcar_all.csv' if kind == 'boxcar' else '*_variance_all.csv'
         pattern = os.path.join(obs_root, 'candidates', suf)
 
     files = sorted(glob.glob(pattern, recursive=True))
@@ -819,7 +810,7 @@ def aggregate_observation_from_super_summaries(
 
     pattern_was_explicit = pattern is not None
     if pattern is None:
-        pattern = os.path.join(obs_root, "*", "candidates", f"*_{kind}_super_summary.vot")
+        pattern = os.path.join(obs_root, "*", "candidates", f"*_{kind}_super_summary.csv")
     files = sorted(glob.glob(pattern, recursive=True))
 
     if out_dir is None:
@@ -838,10 +829,8 @@ def aggregate_observation_from_super_summaries(
         field = "field"
         sbid = os.path.basename(os.path.abspath(obs_root))
         csv_out = os.path.join(out_dir, f"{field}.{sbid}_obs_{kind}_super_summary.csv")
-        vot_out = os.path.join(out_dir, f"{field}.{sbid}_obs_{kind}_super_summary.vot")
         T.write(csv_out, format="csv", overwrite=True)
-        T.write(vot_out, format="votable", overwrite=True)
-        logger.info(f"[ObsSuper] No input VOTs found. Wrote empty outputs to {out_dir}")
+        logger.info(f"[ObsSuper] No input CSVs found. Wrote empty outputs to {out_dir}")
         return T
 
     rows: List[Dict[str, Any]] = []
@@ -877,7 +866,7 @@ def aggregate_observation_from_super_summaries(
             sbid_for_name = f_sbid
 
         try:
-            tab = Table.read(p, format="votable")
+            tab = _read_candidate_table(p)
             tab = _unmask_table(tab)
         except Exception as e:
             logger.warning(f"[ObsSuper] Skipping '{p}' (read error: {e})")
@@ -926,9 +915,7 @@ def aggregate_observation_from_super_summaries(
         field = field_for_name or "field"
         sbid = sbid_for_name or os.path.basename(os.path.abspath(obs_root))
         csv_out = os.path.join(out_dir, f"{field}.{sbid}_obs_{kind}_super_summary.csv")
-        vot_out = os.path.join(out_dir, f"{field}.{sbid}_obs_{kind}_super_summary.vot")
         T.write(csv_out, format="csv", overwrite=True)
-        T.write(vot_out, format="votable", overwrite=True)
         return T
 
     _ensure_sexagesimal_on_rows(rows)
@@ -1112,10 +1099,8 @@ def aggregate_observation_from_super_summaries(
         logger.warning(f"[ObsSuper] Consolidated HDF5 build failed: {e}")
 
     csv_out = os.path.join(out_dir, f"{field}.{sbid}_obs_{kind}_super_summary.csv")
-    vot_out = os.path.join(out_dir, f"{field}.{sbid}_obs_{kind}_super_summary.vot")
     out_tab.write(csv_out, format="csv", overwrite=True)
-    out_tab.write(vot_out, format="votable", overwrite=True)
-    logger.info(f"[ObsSuper] Wrote {len(out_tab)} sources -> {csv_out}, {vot_out}")
+    logger.info(f"[ObsSuper] Wrote {len(out_tab)} sources -> {csv_out}")
 
     write_obs_region_files(
         out_tab,

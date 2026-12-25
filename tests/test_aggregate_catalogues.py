@@ -6,7 +6,7 @@ from fastducc.catalogues import get_psrcat_csv_path
 
 def test_aggregate_beam_candidate_tables_annotates_super_summary(tmp_path):
     """Super summary written by aggregate_beam_candidate_tables includes PSRCAT/RACS columns."""
-    vot_path = tmp_path / "LTR_1840-0516.SB82436.beam05.20260222012218_boxcar_all.vot"
+    csv_path = tmp_path / "LTR_1840-0516.SB82436.beam05.20260222012218_boxcar_all.csv"
     tab = Table(
         {
             "srcname": ["J184226.0-040023.5", "J184000.0-050000.0"],
@@ -22,7 +22,7 @@ def test_aggregate_beam_candidate_tables_annotates_super_summary(tmp_path):
             "scan_id": ["20260222012218", "20260222012218"],
         }
     )
-    tab.write(str(vot_path), format="votable", overwrite=True)
+    tab.write(str(csv_path), format="csv", overwrite=True)
 
     racs_path = tmp_path / "racs_test.xml"
     Table(
@@ -36,7 +36,7 @@ def test_aggregate_beam_candidate_tables_annotates_super_summary(tmp_path):
 
     out_dir = tmp_path / "out"
     aggregate_beam_candidate_tables(
-        [str(vot_path)],
+        [str(csv_path)],
         kind="boxcar",
         out_dir=str(out_dir),
         psrcat_csv_path=get_psrcat_csv_path(),
@@ -44,6 +44,7 @@ def test_aggregate_beam_candidate_tables_annotates_super_summary(tmp_path):
         match_radius_arcsec=40.0,
     )
 
+    assert list(out_dir.glob("*.vot")) == []
     super_csvs = list(out_dir.glob("*_boxcar_super_summary.csv"))
     assert len(super_csvs) == 1
     super_tab = Table.read(str(super_csvs[0]), format="csv")

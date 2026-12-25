@@ -207,7 +207,8 @@ def astropy_table_to_candidates(
     if isinstance(source, Table):
         t = source
     else:
-        t = Table.read(source, format="votable")
+        fmt = "votable" if str(source).lower().endswith((".vot", ".xml")) else "csv"
+        t = Table.read(source, format=fmt)
 
     if len(t) == 0:
         return []
@@ -232,16 +233,11 @@ def astropy_table_to_candidates(
     return candidates
 
 
-def save_candidates_table(table: Table, csv_path: str, vot_path: str) -> None:
-    """
-    Save the Astropy Table to CSV and VOTable.
-    - CSV: plain text; units appear in metadata but not in numeric values.
-    - VOTable: includes unit information in FIELDs where available.
-    """
+def save_candidates_table(table: Table, csv_path: str, vot_path: Optional[str] = None) -> None:
+    """Save the Astropy Table to CSV (``vot_path`` is accepted for API compatibility only)."""
     table.write(csv_path, format="csv", overwrite=True)
-    table.write(vot_path, format="votable", overwrite=True)
 
 
-def save_periodicity_candidates_table(table: Table, csv_path: str, vot_path: str) -> None:
-    """Save periodicity candidates table to CSV and VOTable."""
+def save_periodicity_candidates_table(table: Table, csv_path: str, vot_path: Optional[str] = None) -> None:
+    """Save periodicity candidates table to CSV."""
     save_candidates_table(table, csv_path, vot_path)

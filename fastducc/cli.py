@@ -69,7 +69,7 @@ def build_cli_aggregate_obs(argv: Sequence[str] | None = None) -> argparse.Names
     p.add_argument("--outdir", default=None,
                    help="Output directory (default: <obs-root>/candidates)")
     p.add_argument("--pattern", default=None,
-                   help="Override VOT glob (default: <obs-root>/**/candidates/*_<kind>_super_summary.vot)")
+                   help="Override CSV glob (default: <obs-root>/**/candidates/*_<kind>_super_summary.csv)")
     p.add_argument("--organize", action="store_true", default=True,
                    help="Organize candidate outputs into per-candidate directory trees under <outdir>/<kind>/<srcname>/ (default: True)")
     p.add_argument("--no-organize", action="store_false", dest="organize",
