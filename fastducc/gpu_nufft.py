@@ -113,26 +113,10 @@ def _require_cuda(device_id: int = 0) -> None:
 
 
 def resolve_device(device: str = "auto") -> str:
-    """
-    Resolve compute backend selector ``device`` into ``'cuda'`` or ``'cpu'``.
+    """Resolve compute backend selector ``device`` into ``'cuda'`` or ``'cpu'``."""
+    from fastducc.gpu_utils import resolve_device as _resolve_device
 
-    Parameters
-    ----------
-    device : {'auto', 'cuda', 'cpu'}
-        Requested execution backend.
-    """
-    mode = str("auto" if device is None else device).strip().lower()
-    if mode == "cpu":
-        return "cpu"
-    if mode == "cuda":
-        _require_cuda(0)
-        return "cuda"
-    if mode == "auto":
-        if is_cuda_available():
-            return "cuda"
-        logger.debug("gpu_nufft(device='auto') falling back to CPU: CUDA/CuPy unavailable.")
-        return "cpu"
-    raise ValueError(f"Unsupported device='{device}'; expected 'auto', 'cuda', or 'cpu'.")
+    return _resolve_device(device, context="gpu_nufft")
 
 
 def _get_gpu_store_cls() -> Any:

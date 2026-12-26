@@ -146,6 +146,9 @@ def _get_c2r_plan(grid: Any, nv: int, grid_nu: int) -> Any:
     return plan
 
 
+get_c2r_plan = _get_c2r_plan
+
+
 _SCATTER_ACTIVE_TIME_BLOCK_SRC = r"""
 extern "C" __global__
 void scatter_active_time_block_kernel(

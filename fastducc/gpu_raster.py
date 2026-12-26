@@ -95,32 +95,10 @@ def _require_cuda() -> None:
 
 
 def resolve_device(device: str = "auto") -> str:
-    """
-    Resolve compute backend selector ``device`` into ``'cuda'`` or ``'cpu'``.
+    """Resolve compute backend selector ``device`` into ``'cuda'`` or ``'cpu'``."""
+    from fastducc.gpu_utils import resolve_device as _resolve_device
 
-    Parameters
-    ----------
-    device : {'auto', 'cuda', 'cpu'}
-        Requested execution backend. ``'auto'`` selects ``'cuda'`` when a
-        CUDA device is accessible via CuPy, otherwise falls back to ``'cpu'``.
-
-    Returns
-    -------
-    resolved : {'cuda', 'cpu'}
-        Selected execution backend.
-    """
-    dev = str("auto" if device is None else device).strip().lower()
-    if dev not in ("auto", "cuda", "cpu"):
-        raise ValueError(f"Unsupported device='{device}'; expected 'auto', 'cuda', or 'cpu'.")
-    if dev == "cpu":
-        return "cpu"
-    if dev == "cuda":
-        _require_cuda()
-        return "cuda"
-    if is_cuda_available():
-        return "cuda"
-    logger.debug("gpu_raster(device='auto') falling back to CPU: CUDA/CuPy unavailable.")
-    return "cpu"
+    return _resolve_device(device, context="gpu_raster")
 
 
 def _get_module() -> Any:

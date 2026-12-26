@@ -59,6 +59,18 @@ class RaggedDGAStore:
     def nnz(self) -> int:
         return int(self.cell_offsets[-1]) if self.cell_offsets.size > 0 else 0
 
+    def close(self) -> None:
+        """Flush and close any underlying memory-mapped arrays."""
+        for attr in ("cell_offsets", "cell_uv", "vis_data", "vis_times"):
+            arr = getattr(self, attr, None)
+            if isinstance(arr, np.memmap):
+                mmap_obj = getattr(arr, "_mmap", None)
+                if mmap_obj is not None:
+                    try:
+                        mmap_obj.close()
+                    except ValueError:
+                        pass
+
     @classmethod
     def open(cls, store_dir: str, mode: str = "r") -> "RaggedDGAStore":
         """
