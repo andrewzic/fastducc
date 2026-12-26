@@ -608,6 +608,10 @@ def pack_uv_chunk_to_ragged_gpu(
     threshold: float = 1e-4,
     return_host: bool = True,
     check_bounds: bool = True,
+    *,
+    meta_pool: Optional[Any] = None,
+    vis_pool: Optional[Any] = None,
+    times_pool: Optional[Any] = None,
 ) -> Tuple[Any, Any, Any, Any]:
     """
     Pack ``|V| > threshold`` samples directly from a 3D UV cube chunk ``(nt_chunk, nv, u_half)``

@@ -2541,7 +2541,7 @@ def update_candidate_summary_with_dynspec(
         f"SBID: {sbid or '—'}\n"
         f"Beam: {beam or '—'}\n"
         f"Scan: {scan or '—'}\n"
-        f"Origin MS: {c_info.get('origin_ms') or c_info.get('msname') or '—'}\n"
+        f"Origin MS: {cand_info.get('origin_ms') or cand_info.get('msname') or '—'}\n"
         f"Coord (J2000): {ra_str} {dec_str}\n"
         f"iMJD: {imjd}\n"
         f"Det. time: {det_time_str}\n"

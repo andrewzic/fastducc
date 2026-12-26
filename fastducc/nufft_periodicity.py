@@ -299,6 +299,21 @@ def _process_block_helper(kw: dict) -> dict:
         traceback.print_exc()
         raise e
 
+def _accumulate_stitched_block(
+    mm: np.ndarray,
+    X_blk: np.ndarray,
+    fkeep: np.ndarray,
+    t0: float,
+    t_ref: float,
+    chunk_size: int = 256,
+) -> None:
+    """Accumulate block partial X(l, m, f) into mm with phase exp(-2pi i f (t0 - t_ref))."""
+    phase = np.exp(-1j * 2.0 * np.pi * fkeep * (float(t0) - float(t_ref))).astype(np.complex64)
+    for ks in range(0, X_blk.shape[2], chunk_size):
+        ke = min(ks + chunk_size, X_blk.shape[2])
+        mm[:, :, ks:ke] += X_blk[:, :, ks:ke] * phase[None, None, ks:ke]
+
+
 def run_periodicity(args=None) -> str:
     """
     Driver for periodicity search.
@@ -319,6 +334,7 @@ def run_periodicity(args=None) -> str:
     ut = np.unique(all_times[row_ids_sorted])
     if ut.size < 2:
         raise RuntimeError("Not enough time samples for periodicity axis.")
+    t_ref = float(ut[0])
     dt = float(np.median(np.diff(ut)))
     Nf = args.nfft_t if args.nfft_t is not None else next_pow2(ut.size)
     df = 1.0 / (Nf * dt)
@@ -377,6 +393,7 @@ def run_periodicity(args=None) -> str:
     do_wstacking = getattr(args, "do_wstacking", True)
     supp_w = getattr(args, "supp_w", 4)
     w_oversampling = getattr(args, "w_oversampling", 1.5)
+    min_uv_distance_m = float(getattr(args, "min_uv_distance_m", 0.0) or 0.0)
     taper_window = normalise_taper_window(getattr(args, "taper_window", "none"))
     taper_alpha = float(getattr(args, "taper_alpha", 0.2))
     taper_beta = float(getattr(args, "taper_beta", 6.0))
@@ -497,6 +514,7 @@ def run_periodicity(args=None) -> str:
                     do_wstacking=do_wstacking,
                     supp_w=supp_w,
                     w_oversampling=w_oversampling,
+                    min_uv_distance_m=min_uv_distance_m,
                     taper_window=taper_window,
                     taper_alpha=taper_alpha,
                     taper_beta=taper_beta,
@@ -525,11 +543,7 @@ def run_periodicity(args=None) -> str:
                     # Load full array into RAM. Main thread only holds one 4.6GB block at a
                     # time; chunked accumulation keeps temporary arrays to ~300 MB each.
                     X_blk = np.load(path)
-                    phase = np.exp(1j * 2.0 * np.pi * fkeep * t0).astype(np.complex64)
-                    _chunk = 256
-                    for _ks in range(0, X_blk.shape[2], _chunk):
-                        _ke = min(_ks + _chunk, X_blk.shape[2])
-                        mm[:, :, _ks:_ke] += X_blk[:, :, _ks:_ke] * phase[None, None, _ks:_ke]
+                    _accumulate_stitched_block(mm, X_blk, fkeep, t0, t_ref)
                     
                     # Cleanup
                     del X_blk, meta
@@ -561,6 +575,7 @@ def run_periodicity(args=None) -> str:
                     do_wstacking=do_wstacking,
                     supp_w=supp_w,
                     w_oversampling=w_oversampling,
+                    min_uv_distance_m=min_uv_distance_m,
                     taper_window=taper_window,
                     taper_alpha=taper_alpha,
                     taper_beta=taper_beta,
@@ -574,8 +589,7 @@ def run_periodicity(args=None) -> str:
                 )
                 X_blk = meta["X"]
                 t0 = meta["t0"]
-                phase = np.exp(1j * 2.0 * np.pi * fkeep * t0).astype(np.complex64)
-                mm += X_blk * phase[None, None, :]
+                _accumulate_stitched_block(mm, X_blk, fkeep, t0, t_ref)
                 del X_blk, meta
 
                 dt_blk = time.time() - t_blk_0
@@ -657,7 +671,7 @@ def run_periodicity(args=None) -> str:
                     do_wstacking,
                     supp_w,
                     w_oversampling,
-                    0.0,
+                    min_uv_distance_m,
                     taper_window,
                     taper_alpha,
                     taper_beta,
@@ -681,11 +695,7 @@ def run_periodicity(args=None) -> str:
                 # Load full array into RAM. Main thread only holds one 4.6GB block at a
                 # time; chunked accumulation keeps temporary arrays to ~300 MB each.
                 X_blk = np.load(path)
-                phase = np.exp(1j * 2.0 * np.pi * fkeep * t0).astype(np.complex64)
-                _chunk = 256
-                for _ks in range(0, X_blk.shape[2], _chunk):
-                    _ke = min(_ks + _chunk, X_blk.shape[2])
-                    mm[:, :, _ks:_ke] += X_blk[:, :, _ks:_ke] * phase[None, None, _ks:_ke]
+                _accumulate_stitched_block(mm, X_blk, fkeep, t0, t_ref)
                 
                 # Cleanup
                 del X_blk, meta

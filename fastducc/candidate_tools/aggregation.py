@@ -257,7 +257,6 @@ def generate_obs_variance_candidate_products(
         out_cut = f"{out_prefix}_cutout.fits"
         out_ff = f"{out_prefix}_fullframe.fits"
         out_fig = f"{out_prefix}_summary.pdf"
-        out_lc = f"{out_prefix}_lc_full.npz"
 
         # 1. Fullframe FITS
         if not os.path.exists(out_ff):
@@ -340,26 +339,46 @@ def generate_obs_variance_candidate_products(
             fig.colorbar(im_cut, ax=ax_cut, orientation="horizontal", fraction=0.046, pad=0.10, label="Std (Jy/beam)")
 
             ax_lc = fig.add_subplot(gs[1, 0:2])
-            val_at_pix = float(std_data[y, x])
-            t_plot = np.linspace(0, 5400, 100)
-
             hw = spatial_size // 2
             y0, y1 = max(0, y - hw), min(std_data.shape[0], y + hw)
             x0, x1 = max(0, x - hw), min(std_data.shape[1], x + hw)
             loc_std = std_data[y0:y1, x0:x1]
-            cy, cx = y - y0, x - x0
+            cy_loc, cx_loc = y - y0, x - x0
             mask_off = np.ones_like(loc_std, dtype=bool)
-            mask_off[cy, cx] = False
+            if 0 <= cy_loc < loc_std.shape[0] and 0 <= cx_loc < loc_std.shape[1]:
+                mask_off[cy_loc, cx_loc] = False
             valid_loc = loc_std[mask_off & np.isfinite(loc_std)]
-            err_val = float(np.median(np.abs(valid_loc - np.median(valid_loc))) * 1.4826) if valid_loc.size > 0 else 0.0
-            err_arr = np.full_like(t_plot, err_val)
-
-            ax_lc.errorbar(t_plot, np.full_like(t_plot, val_at_pix), yerr=err_arr, fmt="none",
-                           ecolor="grey", elinewidth=0.8, capsize=0, alpha=0.6, zorder=1)
-            ax_lc.plot(t_plot, np.full_like(t_plot, val_at_pix), color="tab:blue", lw=1.5, label="Obs-level Std (Integrated)", zorder=2)
-            ax_lc.set_xlabel("Time (s)")
-            ax_lc.set_ylabel("Std (Jy/beam)")
-            ax_lc.set_title(f"Variance Detection (time_center={t_center:.1f}, S/N={snr_val:.2f})")
+            if valid_loc.size > 0:
+                bg_med = float(np.median(valid_loc))
+                bg_mad_sig = float(np.median(np.abs(valid_loc - bg_med)) * 1.4826)
+                n_bins = max(8, min(32, int(np.sqrt(valid_loc.size))))
+                ax_lc.hist(valid_loc, bins=n_bins, color="tab:grey", alpha=0.65, label="Local background pixels")
+                ax_lc.axvline(bg_med, color="black", lw=1.2, ls="--", label=f"Median ({bg_med:.4g} Jy/beam)")
+                if bg_mad_sig > 0.0:
+                    ax_lc.axvspan(
+                        bg_med - bg_mad_sig,
+                        bg_med + bg_mad_sig,
+                        color="black",
+                        alpha=0.10,
+                        label=f"±1.4826·MAD ({bg_mad_sig:.4g} Jy/beam)",
+                    )
+            else:
+                ax_lc.text(
+                    0.5,
+                    0.5,
+                    "No finite off-source pixels in local cutout",
+                    ha="center",
+                    va="center",
+                    transform=ax_lc.transAxes,
+                )
+            if np.isfinite(val_at_pix):
+                ax_lc.axvline(val_at_pix, color="tab:red", lw=1.8, label=f"Candidate pixel ({val_at_pix:.4g} Jy/beam)")
+            ax_lc.set_xlabel("Std (Jy/beam)")
+            ax_lc.set_ylabel("Pixel count")
+            ax_lc.set_title(
+                f"No time-resolved lightcurve (integrated observation-level std map; "
+                f"time_center={t_center:.1f}, S/N={snr_val:.2f})"
+            )
             ax_lc.grid(True, alpha=0.3)
             ax_lc.legend(loc="upper right")
 
@@ -381,13 +400,6 @@ def generate_obs_variance_candidate_products(
             fig.savefig(out_fig, bbox_inches="tight")
             plt.close(fig)
             generated.append(out_fig)
-
-        # 4. Lightcurve NPZ
-        if not os.path.exists(out_lc):
-            time_arr = np.linspace(0, 5400, 100)
-            flux_arr = np.full_like(time_arr, float(std_data[y, x]))
-            np.savez(out_lc, time=time_arr, flux=flux_arr, flux_err=err_arr, error=err_arr)
-            generated.append(out_lc)
 
     if generated:
         logger.info(f"[ObsVarProducts] Generated {len(generated)} products for obs-level variance candidates in {ms_base}.")
