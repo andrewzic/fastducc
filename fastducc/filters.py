@@ -141,8 +141,8 @@ def evaluate_candidate_morphology_and_flux(
     1. Morphology Filter (Beam-Aware Unsharp Mask + 2D ACF + Gaussian Fit / Sharpness):
        - If is_synthesis_image=True, accommodates synthesized beam PSF oversampling
          (expected lag-1 autocorrelation r1 > 0.50 in dirty maps).
-       - Evaluates normalized 2D Autocorrelation Function (ACF) of high-pass residual.
-       - Evaluates peak sharpness (relative drop to 4-connected neighbors).
+       - Evaluates normalised 2D Autocorrelation Function (ACF) of high-pass residual.
+       - Evaluates peak sharpness (relative drop to 4-connected neighbours).
        - Fits a 2D Gaussian / second moments to confirm the source is unresolved
          (FWHM <= max_fwhm_factor * W_beam) and non-elongated (axial_ratio <= max_axial_ratio).
        - Rejects annular rings / central depressions and diffuse extended structures.
@@ -632,7 +632,7 @@ def nms_snr_map_2d(
 
         detections.append(det)
 
-        # suppress neighborhood
+        # suppress neighbourhood
         y0 = max(0, y - spatial_radius)
         y1 = min(Ny, y + spatial_radius + 1)
         x0 = max(0, x - spatial_radius)
@@ -707,7 +707,7 @@ def nms_snr_maps_per_width(
             order = np.argsort(snr_vals)[::-1]
             ys, xs, snr_vals = ys[order], xs[order], snr_vals[order]
 
-            # accept peaks, suppress neighbors
+            # accept peaks, suppress neighbours
             for y, x, s in zip(ys, xs, snr_vals):
                 y0 = max(0, y - spatial_radius)
                 y1 = min(Ny, y + spatial_radius + 1)
@@ -747,7 +747,7 @@ def nms_snr_maps_per_width(
 
                 detections.append(det)
 
-                # suppress neighborhood in current time
+                # suppress neighbourhood in current time
                 snr_w[t0, y0:y1, x0:x1] = suppress_val
                 if occ_time is not None:
                     for dt_step in range(-time_radius, time_radius + 1):
@@ -803,7 +803,7 @@ def group_filter_across_widths(
             raise ValueError(f"Unknown policy='{policy}'")
     all_dets.sort(key=sort_key)
 
-    # 4) Occupancy across time centers (lazy-allocated per center_idx)
+    # 4) Occupancy across time centres (lazy-allocated per center_idx)
     occ_by_center: Dict[int, np.ndarray] = {}
     final: List[Dict[str, Any]] = []
 
@@ -836,7 +836,7 @@ def group_filter_across_widths(
         final.append(d)
         kept_per_center[ci] = kept_per_center.get(ci, 0) + 1
 
-        # Suppress spatial neighborhood across +/-time_radius
+        # Suppress spatial neighbourhood across +/-time_radius
         y0 = max(0, y - spatial_radius); y1 = min(Ny, y + spatial_radius + 1)
         x0 = max(0, x - spatial_radius); x1 = min(Nx, x + spatial_radius + 1)
         for dt_step in range(-time_radius, time_radius + 1):

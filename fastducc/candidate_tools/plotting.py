@@ -1216,7 +1216,7 @@ def save_candidate_snippet_products(
 
 
 def _crop_or_pad_cutout(img: np.ndarray, target_size: int) -> np.ndarray:
-    """Crop or pad 2D array to (target_size, target_size) keeping center aligned."""
+    """Crop or pad 2D array to (target_size, target_size) keeping centre aligned."""
     ny, nx = img.shape
     if ny == target_size and nx == target_size:
         return img.astype(np.float32)

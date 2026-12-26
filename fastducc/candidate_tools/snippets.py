@@ -72,7 +72,7 @@ def extract_candidate_snippets(
     pad_mode: str = "constant",
     pad_value: float = np.nan,
     return_indices: bool = True,
-    center_policy: str = "right",    # 'right' uses w//2, 'left' uses (w-1)//2 for center time
+    center_policy: str = "right",    # 'right' uses w//2, 'left' uses (w-1)//2 for centre time
 ) -> List[Dict[str, Any]]:
     """
     Extract candidate snippets from boxcar-smoothed cube,

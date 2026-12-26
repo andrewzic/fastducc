@@ -241,7 +241,7 @@ def analyze_time_axis(
     tolerance: float = 1e-3,
     max_blank_factor: float = 10.0,
 ) -> Dict[str, Any]:
-    """Analyze observation timestamps for regular/irregular spacing and missing gaps."""
+    """Analyse observation timestamps for regular/irregular spacing and missing gaps."""
     n_times = len(times)
     if n_times == 0:
         raise ValueError("No timestamps provided to analyze_time_axis.")
@@ -1963,7 +1963,7 @@ def make_dirty_cube(
     reg_str = f" | Regularized time (blocks={len(time_info.get('blocks', []))}, shifted={time_info.get('n_shifted_blocks', 0)}, method={shift_method}, domain={shift_domain})" if regularize_time else ""
     logger.info(f"MS: {msname} | Observed Frames: {total_frames} (indices {start_idx}..{end_idx}) | Output Planes: {total_planes} | Spacing: {time_info['spacing_type']} ({gap_str}, dt={time_info['dt_nominal']:.4f}s){reg_str} | Targets: {'save-uv (uv-only)' if uv_only else ('save-uv (dirty+uv)' if save_uv else 'dirty-only')}{dm_str} | Chunks: {len(chunk_tasks)} | Mode: {parallel_mode} (workers={n_workers})")
 
-    # In-memory streaming initialization
+    # In-memory streaming initialisation
     header_size = init_empty_fits_cube(out_cube, hdr3d, (total_planes, ny_out, nx_out), dtype=np_dtype, overwrite=overwrite, blank_indices=time_info["blank_indices"] if create_blanks else None) if write_dirty else 0
     header_size_uv_r, header_size_uv_i = 0, 0
     if save_uv:

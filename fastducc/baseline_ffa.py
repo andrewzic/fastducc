@@ -454,9 +454,9 @@ def image_phase_bins_wgridder(
     divide_by_n : bool
         Whether to divide dirty image pixels by direction cosine n.
     center_x, center_y : float
-        Image center shift in radians.
+        Image centre shift in radians.
     wgt_norm : np.ndarray, optional
-        Pre-normalized weights shape (M, 1) to amortize normalization overhead across periods.
+        Pre-normalized weights shape (M, 1) to amortize normalisation overhead across periods.
     n_valid : int, optional
         Precomputed number of valid non-zero weight baselines.
     dirty_buf : np.ndarray, optional
@@ -543,7 +543,7 @@ def evaluate_period_snr(
     Matches the statistical model from riptide.image_snr:
       - Computes phase-mean continuum dirty image.
       - Applies circular boxcar matched filters of various widths.
-      - Normalizes by the spatial image RMS stddev(x, y).
+      - Normalises by the spatial image RMS stddev(x, y).
       - Returns maximum SNR plane and peak candidate if above threshold.
 
     Parameters
@@ -785,7 +785,7 @@ def search_baseline_ffa(
             f"evaluating {n_periods_bp} periods [{trial_periods[0]:.4f} - {trial_periods[-1]:.4f}] s"
         )
 
-        # Precompute normalized weights and valid baseline count once per base period block
+        # Precompute normalised weights and valid baseline count once per base period block
         m_eff = uvw_eff.shape[0]
         if wgt_eff is None:
             wgt_in = np.ones((m_eff, 1), dtype=np.float32)

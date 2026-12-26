@@ -197,7 +197,7 @@ def build_cli_extract_ds(argv: Sequence[str] | None = None) -> argparse.Namespac
 
 
 def _setup_logging(argv: Sequence[str]) -> None:
-    """Initialize structured logging once at CLI entry based on verbosity flags."""
+    """Initialise structured logging once at CLI entry based on verbosity flags."""
     is_verbose = any(arg in argv for arg in ("-v", "--verbose"))
     level = logging.DEBUG if is_verbose else logging.INFO
     logging.basicConfig(

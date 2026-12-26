@@ -76,7 +76,7 @@ def test_prepare_baseline_series(synthetic_vis_data):
     assert vis_pseudo.shape == (nbl * nchan, nt)
     assert uvw_pseudo.shape == (nbl * nchan, 3, nt)
 
-    # 3. Subband mode (Option 2)
+    # 3. Subbanded mode
     nsub = 2
     vis_sub, wgt_sub, uvw_sub, eff_freq_sub, _ = prepare_baseline_series(
         vis_3d, wgt_3d, uvw_3d, chan_freq, dt, collapse_channels=True, nsubbands=nsub, dm=10.0, exact_uvw=True
@@ -86,7 +86,7 @@ def test_prepare_baseline_series(synthetic_vis_data):
     assert uvw_sub.shape == (nbl * nsub, 3, nt)
     assert len(eff_freq_sub) == 1  # [c_light] for dimensionless wavelengths
 
-    # 4. Default mode (Option 1 pseudo-baselines with exact UVW)
+    # 4. Default mode (pseudo-baselines with exact UVW)
     vis_def, wgt_def, uvw_def, eff_freq_def, _ = prepare_baseline_series(
         vis_3d, wgt_3d, uvw_3d, chan_freq, dt
     )
@@ -130,7 +130,7 @@ def test_fold_options(synthetic_vis_data):
         vis_3d, wgt_3d, uvw_3d, chan_freq, dt, collapse_channels=True
     )
 
-    # Option B
+    # Full-duration baseline fold
     uvw_b, wgt_b, folded_b, periods_b = fold_baselines_option_b(
         vis_2d, wgt_2d, uvw_track, base_period_bins=16, tsamp=dt
     )
@@ -139,7 +139,7 @@ def test_fold_options(synthetic_vis_data):
     assert folded_b.shape[2] == 16
     assert len(periods_b) > 0
 
-    # Option A (segmented)
+    # Segmented baseline fold
     uvw_a, wgt_a, folded_a, periods_a = fold_baselines_option_a(
         vis_2d, wgt_2d, uvw_track, base_period_bins=16, tsamp=dt, segment_duration_s=5.0
     )
@@ -229,7 +229,7 @@ def test_dispersed_offaxis_recovery():
             sp_phase = 2.0 * np.pi * (uvw_3d[b, 0, :] * l0 + uvw_3d[b, 1, :] * m0) / lam
             vis_3d[b, c, :] = 6.0 * pulse * np.exp(-1j * sp_phase)
 
-    # 1. Search with exact UVW pseudo-baselines (Option 1)
+    # 1. Search with exact UVW pseudo-baselines
     res_exact = search_baseline_ffa(
         (vis_3d, wgt_3d, uvw_3d, chan_freq, dt),
         period_min=1.0,
@@ -247,7 +247,7 @@ def test_dispersed_offaxis_recovery():
         snr_thresh=4.0
     )
 
-    # 2. Search with collapsed channels (Option B / collapsed)
+    # 2. Search with collapsed channels
     res_collapsed = search_baseline_ffa(
         (vis_3d, wgt_3d, uvw_3d, chan_freq, dt),
         period_min=1.0,

@@ -319,7 +319,7 @@ def build_cli(argv=None):
     parser.add_argument('--slurm-mem', default='32GB', help='Memory per worker (e.g., 32GB)')
     parser.add_argument('--slurm-walltime', default='02:30:00')
     parser.add_argument('--slurm-job-extra', nargs='*', default=[],
-                        help='Extra SLURM directives, e.g. ["--exclusive"]')
+                        help='Extra SLURM directives, e.g. ["--tmp=20G"]')
     parser.add_argument('--slurm-interface', default=None,
                         help='Network interface name (if needed for TCP comms)')
     parser.add_argument('--dask-job-name', default=None,

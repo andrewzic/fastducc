@@ -24,7 +24,7 @@ def lm_from_xy(x: float, y: float,
     """
     Map image pixel (x,y) to direction cosines (l,m).
     Pixel scales must be in radians/pixel (as used in ducc0.wgridder).
-    Phase center (l=0, m=0) sits at 0-based pixel (npix_x // 2, npix_y // 2),
+    Phase centre (l=0, m=0) sits at 0-based pixel (npix_x // 2, npix_y // 2),
     matching ducc0.wgridder, fftshift/c2r, and WSClean (CRPIX = N // 2 + 1).
     """
     xc = float(npix_x // 2)
@@ -125,13 +125,13 @@ def _build_tan_wcs_for_snippet(spatial_size: int,
                                radesys: str = "ICRS",
                                equinox: float = None) -> WCS:
     """
-    Build a 2D TAN WCS centered at the snippet center pixel with full, explicit
+    Build a 2D TAN WCS centred at the snippet centre pixel with full, explicit
     scale and orientation parameters.
 
     Parameters
     ----------
     spatial_size : int
-        N for an N x N snippet (reference pixel at the center).
+        N for an N x N snippet (reference pixel at the centre).
     ra_rad, dec_rad : float
         World coordinates of the detection (radians) at the snippet center.
     pixscale_rad : float
@@ -196,7 +196,7 @@ def _build_fullframe_wcs(npix_x: int, npix_y: int,
         radesys=radesys,
         equinox=equinox
     )
-    # Overwrite CRPIX to be the full-frame FFT phase center (FITS is 1-based: N // 2 + 1)
+    # Overwrite CRPIX to be the full-frame FFT phase centre (FITS is 1-based: N // 2 + 1)
     wcs_full.wcs.crpix = [float(npix_x // 2 + 1), float(npix_y // 2 + 1)]
     return wcs_full
 

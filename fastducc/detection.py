@@ -149,7 +149,7 @@ def boxcar_search_time(
         if t0_idx.size == 0:
             continue
 
-        # time centers for window [t0, t0+w)
+        # time centres for window [t0, t0+w)
         centers = times[t0_idx + (w // 2)]
 
         # Top-K per width

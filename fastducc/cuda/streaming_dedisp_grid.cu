@@ -1834,7 +1834,7 @@ extern "C" __global__ void normalise_sparse_grid_kernel(
 
 /**
  * Normalise dense UV raster grid (nt_out, nv, u_half) by per-snapshot natural
- * weight scale ``snap_inv_w[t]`` (e.g., ``1.0f / (wgt_max[t] * n_valid[t])``
+ * weight scale ``snap_inv_w[t]`` (e.g., ``1.0f / sum_w[t]``
  * matching ``fastducc.imaging.grid_chunk_uv_cube`` and ``ducc0.wgridder.vis2grid``).
  *
  * Launch geometry:
@@ -1949,8 +1949,8 @@ extern "C" __global__ void normalise_sparse_grid_snapshot_kernel(
  * ``fastducc.imaging.grid_chunk_uv_cube``:
  *   - For each snapshot ``t``, reduces channels into ``nsub_eff`` subbands.
  *   - Finds ``wgt_max[t] = max_{bl, s} w_sub[bl, s, t]`` and
- *     ``n_valid[t] = count_{bl, s}(w_sub[bl, s, t] > 0)``.
- *   - If ``divide_by_n != 0``: ``snap_inv_w[t] = 1.0f / (wgt_max[t] * n_valid[t])``
+ *     ``sum_w[t] = sum_{bl, s} w_sub[bl, s, t]``.
+ *   - If ``divide_by_n != 0``: ``snap_inv_w[t] = 1.0f / sum_w[t]``
  *     else: ``snap_inv_w[t] = 1.0f / wgt_max[t]``.
  *
  * Launch geometry:
@@ -1977,6 +1977,7 @@ extern "C" __global__ void compute_snapshot_vis2grid_norm_kernel(
     int divide_by_n
 ) {
     __shared__ float s_max_w[256];
+    __shared__ double s_sum_w[256];
     __shared__ int s_cnt_w[256];
 
     const int t = blockIdx.x;
@@ -1986,6 +1987,7 @@ extern "C" __global__ void compute_snapshot_vis2grid_norm_kernel(
 
     const int tid = threadIdx.y * blockDim.x + threadIdx.x;
     float local_max = 0.0f;
+    double local_sum = 0.0;
     int local_cnt = 0;
 
     if (is_snapshot_valid(t, nchan, collapse_channels, min_valid_channels, raw_valid_chans, dedisp_valid_chans)) {
@@ -2026,6 +2028,7 @@ extern "C" __global__ void compute_snapshot_vis2grid_norm_kernel(
                 const float wf = static_cast<float>(sum_w);
                 if (wf > 0.0f) {
                     local_cnt += 1;
+                    local_sum += static_cast<double>(wf);
                     if (wf > local_max) {
                         local_max = wf;
                     }
@@ -2035,6 +2038,7 @@ extern "C" __global__ void compute_snapshot_vis2grid_norm_kernel(
     }
 
     s_max_w[tid] = local_max;
+    s_sum_w[tid] = local_sum;
     s_cnt_w[tid] = local_cnt;
     __syncthreads();
 
@@ -2043,6 +2047,7 @@ extern "C" __global__ void compute_snapshot_vis2grid_norm_kernel(
             if (s_max_w[tid + stride] > s_max_w[tid]) {
                 s_max_w[tid] = s_max_w[tid + stride];
             }
+            s_sum_w[tid] += s_sum_w[tid + stride];
             s_cnt_w[tid] += s_cnt_w[tid + stride];
         }
         __syncthreads();
@@ -2054,7 +2059,7 @@ extern "C" __global__ void compute_snapshot_vis2grid_norm_kernel(
         if (wmax > 0.0f && nval > 0) {
             double denom = static_cast<double>(wmax);
             if (divide_by_n == 1) {
-                denom *= static_cast<double>(nval);
+                denom = s_sum_w[0];
             } else if (divide_by_n == 2) {
                 const int nsub_norm = (collapse_channels != 0 && nsub_eff <= 1) ? 1 : max(1, nsub_eff);
                 const double nbl_eff = fmax(1.0, static_cast<double>(nval) / static_cast<double>(nsub_norm));
@@ -2849,7 +2854,7 @@ extern "C" __global__ void compute_w3d_batch_meta_kernel(
     const int* __restrict__ raw_valid_chans,
     const int* __restrict__ dedisp_valid_chans,
     float* __restrict__ out_wmax,
-    int* __restrict__ out_nvalid,
+    float* __restrict__ out_wsum_norm,
     double* __restrict__ out_wmin_abs,
     double* __restrict__ out_wmax_abs,
     int t_start,
@@ -2865,7 +2870,7 @@ extern "C" __global__ void compute_w3d_batch_meta_kernel(
     int flip_w
 ) {
     __shared__ float s_wmax[256];
-    __shared__ int s_nvalid[256];
+    __shared__ double s_wsum[256];
     __shared__ double s_wmin[256];
     __shared__ double s_wmax_abs[256];
 
@@ -2881,7 +2886,7 @@ extern "C" __global__ void compute_w3d_batch_meta_kernel(
     );
 
     float loc_wmax = 0.0f;
-    int loc_nvalid = 0;
+    double loc_wsum = 0.0;
     double loc_wmin = 1.0e300;
     double loc_wmax_abs = -1.0;
 
@@ -2934,7 +2939,7 @@ extern "C" __global__ void compute_w3d_batch_meta_kernel(
                 if (wf > loc_wmax) {
                     loc_wmax = wf;
                 }
-                loc_nvalid += 1;
+                loc_wsum += static_cast<double>(wf);
                 if (sum_re != 0.0 || sum_im != 0.0) {
                     int t_uvw = t;
                     if (is_collapsed == 0 && exact_uvw != 0) {
@@ -2953,7 +2958,7 @@ extern "C" __global__ void compute_w3d_batch_meta_kernel(
     }
 
     s_wmax[tid] = loc_wmax;
-    s_nvalid[tid] = loc_nvalid;
+    s_wsum[tid] = loc_wsum;
     s_wmin[tid] = loc_wmin;
     s_wmax_abs[tid] = loc_wmax_abs;
     __syncthreads();
@@ -2961,7 +2966,7 @@ extern "C" __global__ void compute_w3d_batch_meta_kernel(
     for (int stride = 128; stride > 0; stride >>= 1) {
         if (tid < stride) {
             if (s_wmax[tid + stride] > s_wmax[tid]) s_wmax[tid] = s_wmax[tid + stride];
-            s_nvalid[tid] += s_nvalid[tid + stride];
+            s_wsum[tid] += s_wsum[tid + stride];
             if (s_wmin[tid + stride] < s_wmin[tid]) s_wmin[tid] = s_wmin[tid + stride];
             if (s_wmax_abs[tid + stride] > s_wmax_abs[tid]) s_wmax_abs[tid] = s_wmax_abs[tid + stride];
         }
@@ -2970,7 +2975,9 @@ extern "C" __global__ void compute_w3d_batch_meta_kernel(
 
     if (tid == 0) {
         out_wmax[t_local] = s_wmax[0];
-        out_nvalid[t_local] = s_nvalid[0];
+        out_wsum_norm[t_local] = (s_wmax[0] > 0.0f)
+            ? static_cast<float>(s_wsum[0] / static_cast<double>(s_wmax[0]))
+            : 0.0f;
         out_wmin_abs[t_local] = s_wmin[0];
         out_wmax_abs[t_local] = s_wmax_abs[0];
     }
@@ -3193,7 +3200,7 @@ extern "C" __global__ void dedisperse_and_wgridder_3d_batch_splat_kernel(
  */
 extern "C" __global__ void ducc_wscreen_and_corr_batch_kernel(
     const float2* __restrict__ plane_grid,
-    const int* __restrict__ batch_nvalid,
+    const float* __restrict__ batch_wsum_norm,
     const double* __restrict__ cor_x,
     const double* __restrict__ cor_wgtpsi,
     const float* __restrict__ cfu,
@@ -3226,8 +3233,8 @@ extern "C" __global__ void ducc_wscreen_and_corr_batch_kernel(
         return;
     }
 
-    const int n_valid = batch_nvalid[t_local];
-    if (n_valid <= 0) {
+    const float wsum_norm = batch_wsum_norm[t_local];
+    if (wsum_norm <= 0.0f) {
         if (rgrid_nv_nu != nullptr) {
             rgrid_nv_nu[(static_cast<size_t>(t_local) * static_cast<size_t>(nv) + static_cast<size_t>(jx)) * static_cast<size_t>(grid_nu) + static_cast<size_t>(ix)] = 0.0f;
         }
@@ -3289,7 +3296,7 @@ extern "C" __global__ void ducc_wscreen_and_corr_batch_kernel(
     }
 
     const float snap_scale = (use_snapshot_norm != 0 && divide_by_n != 0)
-        ? (1.0f / static_cast<float>(n_valid))
+        ? (1.0f / wsum_norm)
         : 1.0f;
     const float val = acc * static_cast<float>(fct) * snap_scale;
 
@@ -3307,10 +3314,8 @@ extern "C" __global__ void ducc_wscreen_and_corr_batch_kernel(
                 const int icfv = (ky_raw < 0) ? -ky_raw : ky_raw;
                 dval *= cfu[icfu] * cfv[icfv];
             }
-            // Note: cp.fft.ifft2 divided by (grid_nu*nv), whereas vis2dirty unnormalised FFT
-            // matches grid_nu*nv * val; Wait: vis2grid stores F(rgrid) where rgrid already has 1/(nu*nv),
-            // and c2r_imaging multiplies by (nu*nv) in irfft2 (inorm=2 divides by nu*nv? No, irfft2 divides by nu*nv
-            // while vis2dirty does NOT divide by nu*nv — let's match c2r_imaging scale = 1.0 * (grid_nu*nv)!)
+            // Match c2r_imaging/vis2dirty normalisation: vis2grid stores unscaled forward FFT
+            // values (with 1/(nu*nv) removed upon irfft2), so scale by (grid_nu * nv).
             const float dirty_scale = static_cast<float>(grid_nu) * static_cast<float>(nv);
             const size_t dst = (static_cast<size_t>(t_start + t_local) * static_cast<size_t>(nydirty) + static_cast<size_t>(y_out)) * static_cast<size_t>(nxdirty) + static_cast<size_t>(x_out);
             dirty_out[dst] = dval * dirty_scale;

@@ -2,7 +2,7 @@
 """
 fastducc.dask_utils
 ===================
-Unified, robust Dask cluster initialization and SLURMCluster management across
+Unified, robust Dask cluster initialisation and SLURMCluster management across
 FastDUCC transient search, cube generation, NUFFT periodicity, and Lotrun periodicity pipelines.
 
 Standardises:
@@ -322,7 +322,7 @@ def get_dask_client(
     target_duration: str = "3600s",
 ) -> Tuple[Any, Optional[Any]]:
     """
-    Unified entrypoint to initialize a Dask Client + Cluster across FastDUCC
+    Unified entrypoint to initialise a Dask Client + Cluster across FastDUCC
     and Lotrun Periodicity pipelines.
     
     Returns:

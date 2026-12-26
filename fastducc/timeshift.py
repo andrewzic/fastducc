@@ -1,7 +1,7 @@
 """
 fastducc.timeshift
 ==================
-Time grid regularization, gap padding, and sub-sample block time synchronization
+Time grid regularisation, gap padding, and sub-sample block time synchronization
 for radio interferometric data and FITS cubes.
 
 Supports:
