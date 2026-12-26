@@ -175,9 +175,16 @@ def extract_candidate_snippets(
             raw_t0 = k0_clip
             raw_t1 = k1_clip + w - 1
             raw_cutout = cube[raw_t0:raw_t1, y0_clip:y1_clip, x0_clip:x1_clip].astype(np.float64, copy=False)
-            csum_cut = np.zeros((raw_cutout.shape[0] + 1, raw_cutout.shape[1], raw_cutout.shape[2]), dtype=np.float64)
-            csum_cut[1:] = np.cumsum(raw_cutout, axis=0)
-            sub_cube = (csum_cut[w : n_sm_frames + w] - csum_cut[:n_sm_frames]) / float(w)
+            valid = np.isfinite(raw_cutout)
+            clean = np.where(valid, raw_cutout, 0.0)
+            csum_val = np.zeros((raw_cutout.shape[0] + 1, raw_cutout.shape[1], raw_cutout.shape[2]), dtype=np.float64)
+            csum_cnt = np.zeros_like(csum_val)
+            csum_val[1:] = np.cumsum(clean, axis=0)
+            csum_cnt[1:] = np.cumsum(valid.astype(np.float64), axis=0)
+            win_sum = csum_val[w : n_sm_frames + w] - csum_val[:n_sm_frames]
+            win_cnt = csum_cnt[w : n_sm_frames + w] - csum_cnt[:n_sm_frames]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                sub_cube = np.where(win_cnt > 0.0, win_sum / win_cnt, np.nan)
         else:
             sub_cube = np.empty((0, y1_clip - y0_clip, x1_clip - x0_clip), dtype=np.float64)
 

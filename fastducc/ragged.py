@@ -284,6 +284,9 @@ def _has_cuda_backend() -> bool:
         return False
 
 
+_UINT16_MAX = 65535
+
+
 def pack_chunk_to_ragged_csr(
     dga_sub: np.ndarray,
     t_chunk: np.ndarray,
@@ -316,6 +319,10 @@ def pack_chunk_to_ragged_csr(
         logger.debug("pack_chunk_to_ragged_csr(device='auto') falling back to CPU: CUDA backend unavailable.")
 
     M, nt = dga_sub.shape
+    if nt > _UINT16_MAX:
+        raise ValueError(
+            f"nt_chunk ({nt}) exceeds uint16 maximum ({_UINT16_MAX}) for ragged CSR cell_counts."
+        )
     thr_sq = float(threshold) * float(threshold)
 
     if HAS_NUMBA:
@@ -371,6 +378,10 @@ def write_ragged_fragment(
     nnz = len(vis_data)
     if len(cell_counts) != n_active:
         raise ValueError(f"cell_counts length ({len(cell_counts)}) != n_active ({n_active})")
+    if n_active > 0 and int(np.max(cell_counts)) > _UINT16_MAX:
+        raise ValueError(
+            f"cell_counts max ({int(np.max(cell_counts))}) exceeds uint16 maximum ({_UINT16_MAX})."
+        )
     if len(vis_times) != nnz:
         raise ValueError(f"vis_times length ({len(vis_times)}) != nnz ({nnz})")
 

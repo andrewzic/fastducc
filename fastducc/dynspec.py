@@ -476,6 +476,14 @@ def _compute_disjoint_slices(
     Eliminates race conditions when writing into global accumulator arrays.
     """
     B = len(t_chunk_idx)
+    if B == 0:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)
+    if B > 1 and not np.all(t_chunk_idx[1:] >= t_chunk_idx[:-1]):
+        logger.warning(
+            "t_chunk_idx is not monotonically sorted; falling back to a single sequential slice "
+            "to avoid concurrent write races."
+        )
+        return np.array([0], dtype=np.int32), np.array([B], dtype=np.int32)
     n_sl = min(max(1, n_threads), B)
     target_split = np.linspace(0, B, n_sl + 1).astype(int)
     starts = []
@@ -757,8 +765,9 @@ def extract_phased_dynamic_spectra_from_ms(
             pol_indices = [lbl2idx["RR"], lbl2idx["LL"]]
             pol_factors = [0.5, 0.5]
         else:
-            pol_indices = [0]
-            pol_factors = [1.0]
+            raise ValueError(
+                f"Cannot form Stokes I dynamic spectrum: XX/YY or RR/LL not found in MS correlations {corr_labels}"
+            )
     elif pol_req == "V":
         if "XY" in lbl2idx and "YX" in lbl2idx:
             pol_indices = [lbl2idx["XY"], lbl2idx["YX"]]
@@ -774,9 +783,9 @@ def extract_phased_dynamic_spectra_from_ms(
         pol_indices = [lbl2idx[pol_req]]
         pol_factors = [1.0]
     else:
-        # Default fallback to first correlation
-        pol_indices = [0]
-        pol_factors = [1.0]
+        raise ValueError(
+            f"Requested polarisation '{pol}' not found in MS correlations {corr_labels}"
+        )
 
     # 4. Compute Direction Cosines (l, m, n-1) for each target
     K = len(targets)
@@ -1259,12 +1268,17 @@ def load_dynamic_spectrum_hdf5(
         freq_mhz = freq_raw / 1e6 if np.max(freq_raw) > 1e6 else freq_raw
         flux_raw = f["flux"][:]
 
-        # Extract Stokes I or requested polarization
+        # Extract Stokes I or requested polarisation
         if flux_raw.ndim == 4:
-            if flux_raw.shape[-1] >= 2 and pol.upper() in ["I", "STOKES I"]:
+            if flux_raw.shape[-1] == 1:
+                data = np.real(flux_raw[0, :, :, 0])
+            elif pol.upper() in ("I", "STOKES I"):
                 data = 0.5 * np.real(flux_raw[0, :, :, 0] + flux_raw[0, :, :, -1])
             else:
-                data = np.real(flux_raw[0, :, :, 0])
+                raise ValueError(
+                    f"Unsupported polarisation '{pol}' for 4D dynamic spectrum with "
+                    f"{flux_raw.shape[-1]} correlation(s); only Stokes I is supported."
+                )
         elif flux_raw.ndim == 3:
             data = np.real(flux_raw[0, :, :])
         elif flux_raw.ndim == 2:

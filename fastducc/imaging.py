@@ -42,15 +42,21 @@ def _collapse_correlations(
     """
     if corr_mode == 'average':
         if average_correlations:
-            wsum = wgt.sum(axis=2)
+            valid = (wgt > 0.0) & np.isfinite(wgt) & np.isfinite(data)
+            w_clean = np.where(valid, wgt, 0.0)
+            d_clean = np.where(valid, data, 0.0)
+            wsum = w_clean.sum(axis=2)
             with np.errstate(invalid='ignore', divide='ignore'):
-                vis = (data * wgt).sum(axis=2) / np.where(wsum > 0.0, wsum, np.nan)
+                vis = (d_clean * w_clean).sum(axis=2) / np.where(wsum > 0.0, wsum, np.nan)
             vis = np.nan_to_num(vis, nan=0.0)
             wgt_2d = wsum
         else:
             ci = 0 if corr_index is None else corr_index
-            vis = data[:, :, ci]
-            wgt_2d = wgt[:, :, ci]
+            raw_v = data[:, :, ci]
+            raw_w = wgt[:, :, ci]
+            valid = (raw_w > 0.0) & np.isfinite(raw_w) & np.isfinite(raw_v)
+            vis = np.where(valid, raw_v, 0.0)
+            wgt_2d = np.where(valid, raw_w, 0.0)
     elif corr_mode == 'single':
         if single_pol not in lbl2idx:
             raise ValueError(f"Requested single_pol='{single_pol}' not present in MS correlations: {labels}")
@@ -76,8 +82,8 @@ def _collapse_correlations(
         i1, i2 = (lbl2idx['XX'], lbl2idx['YY']) if use_linear else (lbl2idx['RR'], lbl2idx['LL'])
         v1, w1 = data[:, :, i1], wgt[:, :, i1]
         v2, w2 = data[:, :, i2], wgt[:, :, i2]
-        present1 = (w1 > 0.0)
-        present2 = (w2 > 0.0)
+        present1 = (w1 > 0.0) & np.isfinite(w1) & np.isfinite(v1)
+        present2 = (w2 > 0.0) & np.isfinite(w2) & np.isfinite(v2)
         n_valid = present1.astype(np.int32) + present2.astype(np.int32)
         sum_vis = np.where(present1, v1, 0.0) + np.where(present2, v2, 0.0)
         with np.errstate(invalid='ignore', divide='ignore'):
@@ -247,9 +253,9 @@ def continuum_image(
     )
     dirty = dirty.T
 
-    n_valid = int(np.count_nonzero(wgt_2d))
-    if n_valid > 0:
-        dirty = dirty / n_valid
+    wgt_sum = float(np.sum(wgt_2d, dtype=np.float64))
+    if wgt_sum > 0.0:
+        dirty = dirty / wgt_sum
 
     return dirty
     
@@ -561,9 +567,10 @@ def grid_chunk_cube(
             cube[t_idx, :, :] = 0.0
             continue
 
-        wgt_norm = (wgt_input / wgt_max).astype(np.float32, copy=False)
-        n_valid = int(np.count_nonzero(wgt_norm))
-        if n_valid == 0:
+        wgt_dtype = np.float32 if vis_input.dtype == np.complex64 else np.float64
+        wgt_norm = (wgt_input / wgt_max).astype(wgt_dtype, copy=False)
+        wgt_sum = float(np.sum(wgt_norm, dtype=np.float64))
+        if wgt_sum <= 0.0:
             cube[t_idx, :, :] = 0.0
             continue
 
@@ -592,8 +599,8 @@ def grid_chunk_cube(
             double_precision_accumulation=double_precision_accumulation,
             dirty=dirty_buf,
         )
-        if divide_by_n and n_valid > 0:
-            cube[t_idx, :, :] = dirty_buf.T / n_valid
+        if divide_by_n and wgt_sum > 0.0:
+            cube[t_idx, :, :] = dirty_buf.T / wgt_sum
         else:
             cube[t_idx, :, :] = dirty_buf.T
 
@@ -749,9 +756,10 @@ def grid_chunk_uv_cube(
             cube[t_idx, :, :] = 0.0
             continue
 
-        wgt_norm = (wgt_input / wgt_max).astype(np.float32, copy=False)
-        n_valid = int(np.count_nonzero(wgt_norm))
-        if n_valid == 0:
+        wgt_dtype = np.float32 if vis_input.dtype == np.complex64 else np.float64
+        wgt_norm = (wgt_input / wgt_max).astype(wgt_dtype, copy=False)
+        wgt_sum = float(np.sum(wgt_norm, dtype=np.float64))
+        if wgt_sum <= 0.0:
             cube[t_idx, :, :] = 0.0
             continue
 
@@ -780,8 +788,8 @@ def grid_chunk_uv_cube(
             double_precision_accumulation=double_precision_accumulation,
             grid=grid_buf,
         )
-        if divide_by_n and n_valid > 0:
-            cube[t_idx, :, :] = grid_buf.T / n_valid
+        if divide_by_n and wgt_sum > 0.0:
+            cube[t_idx, :, :] = grid_buf.T / wgt_sum
         else:
             cube[t_idx, :, :] = grid_buf.T
 

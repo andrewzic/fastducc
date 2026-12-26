@@ -248,38 +248,48 @@ def evaluate_candidate_morphology_and_flux(
             eff_max_lag1 = max_hp_lag1 if max_hp_lag1 is not None else 0.25
             eff_box = box_size if box_size is not None else 5
 
-        # Border background estimate
+        # Border background estimate (NaN-safe for edge-padded cutouts)
         border = np.concatenate([cut[0, :], cut[-1, :], cut[:, 0], cut[:, -1]])
-        bg = float(np.median(border))
+        finite_border = border[np.isfinite(border)]
+        finite_all = cut[np.isfinite(cut)]
+        if finite_border.size > 0:
+            bg = float(np.median(finite_border))
+        elif finite_all.size > 0:
+            bg = float(np.median(finite_all))
+        else:
+            bg = 0.0
+        cut_clean = np.where(np.isfinite(cut), cut, bg)
 
-        # Peak search near center (within central search window)
+        # Peak search near centre (within central search window)
         search_r = max(2, int(round(w_beam * 0.75)))
         y_lo, y_hi = max(0, cy - search_r), min(ny, cy + search_r + 1)
         x_lo, x_hi = max(0, cx - search_r), min(nx, cx + search_r + 1)
-        central_sub = cut[y_lo:y_hi, x_lo:x_hi]
+        central_sub = cut_clean[y_lo:y_hi, x_lo:x_hi]
         py_rel, px_rel = np.unravel_index(np.argmax(central_sub), central_sub.shape)
         py = y_lo + py_rel
         px = x_lo + px_rel
-        peak_val = float(cut[py, px])
+        peak_val = float(cut_clean[py, px])
         peak_exc = peak_val - bg
 
-        # 4-connected sharpness around candidate peak
-        nb = [
+        # 4-connected sharpness around candidate peak (skip non-finite neighbours)
+        nb_raw = [
             cut[max(0, py - 1), px],
             cut[min(ny - 1, py + 1), px],
             cut[py, max(0, px - 1)],
             cut[py, min(nx - 1, px + 1)],
         ]
+        nb_finite = [float(v) for v in nb_raw if np.isfinite(v)]
+        nb_mean = float(np.mean(nb_finite)) if nb_finite else bg
         if peak_exc > 0:
-            sharpness = float((peak_val - np.mean(nb)) / peak_exc)
+            sharpness = float((peak_val - nb_mean) / peak_exc)
         elif peak_val > 0:
-            sharpness = float((peak_val - np.mean(nb)) / peak_val)
+            sharpness = float((peak_val - nb_mean) / peak_val)
         else:
             sharpness = 0.0
 
         # Unsharp Mask & 2D ACF
-        bg_unsharp = uniform_filter(cut, size=eff_box, mode="nearest")
-        hp = cut - bg_unsharp
+        bg_unsharp = uniform_filter(cut_clean, size=eff_box, mode="nearest")
+        hp = cut_clean - bg_unsharp
         hp_sub = hp - np.mean(hp)
         var = np.sum(hp_sub**2)
         if var > 0:
@@ -306,12 +316,13 @@ def evaluate_candidate_morphology_and_flux(
                 return bg_val + A * np.exp(-0.5 * (((x - x_c) / sig_x)**2 + ((y - y_c) / sig_y)**2))
 
             Y, X = np.indices((ny, nx))
+            finite_mask = np.isfinite(cut)
             sig0 = max(1.0, w_beam / 2.355)
             try:
                 popt, _ = curve_fit(
                     gauss_model,
-                    (Y.ravel(), X.ravel()),
-                    cut.ravel(),
+                    (Y[finite_mask], X[finite_mask]),
+                    cut[finite_mask],
                     p0=[peak_exc, px, py, sig0, sig0, bg],
                     bounds=(
                         [0.0, max(0, px - 4), max(0, py - 4), 0.5, 0.5, -np.inf],
@@ -332,7 +343,7 @@ def evaluate_candidate_morphology_and_flux(
             Y, X = np.ogrid[:ny, :nx]
             R = np.sqrt((X - px)**2 + (Y - py)**2)
             aper = R <= r_aper
-            I_pos = np.maximum(cut - bg, 0.0) * aper
+            I_pos = np.maximum(cut_clean - bg, 0.0) * aper
             tot_flux = np.sum(I_pos)
             if tot_flux > 0:
                 mu_x = np.sum(X * I_pos) / tot_flux
@@ -363,18 +374,19 @@ def evaluate_candidate_morphology_and_flux(
             if axial_ratio > max_axial_ratio:
                 is_point_like = False
                 reasons.append(f"Elongated ridge artifact (Axial ratio = {axial_ratio:.2f} > {max_axial_ratio:.2f})")
-            global_max = float(np.max(cut))
-            center_val = float(cut[cy, cx])
+            global_max = float(np.nanmax(cut_clean))
+            center_val = float(cut_clean[cy, cx])
             if center_val < 0.4 * global_max and np.hypot(py - cy, px - cx) > (w_beam * 0.65):
                 is_point_like = False
                 reasons.append(f"Annular ring artifact (Center={center_val:.2g} < 0.4*Max={global_max:.2g})")
 
     # 4. Flux Integrity Check (Pulse Profile or Cutouts)
-    is_valid_flux = True
-    on_flux_share = 1.0
-    on_snr = 10.0
+    is_valid_flux: Optional[bool] = None
+    on_flux_share = float("nan")
+    on_snr = float("nan")
 
     if profile is not None and len(profile) >= 4:
+        is_valid_flux = True
         prof = np.asarray(profile, dtype=np.float64)
         nbins = len(prof)
         if on_bins is None:
@@ -405,6 +417,7 @@ def evaluate_candidate_morphology_and_flux(
             reasons.append(f"Insignificant on-pulse flux (On-SNR = {on_snr:.2f} < {min_on_snr:.2f})")
 
     elif cutout_off is not None and cutout_off.shape == cut.shape:
+        is_valid_flux = True
         # Evaluate via on-pulse and off-pulse cutouts if profile is not provided
         c_off = np.asarray(cutout_off, dtype=np.float64)
         cy, cx = cut.shape[0] // 2, cut.shape[1] // 2
@@ -429,8 +442,8 @@ def evaluate_candidate_morphology_and_flux(
             is_valid_flux = False
             reasons.append(f"Insignificant on-pulse flux (On-SNR = {on_snr:.2f} < {min_on_snr:.2f})")
 
-    passed_all = is_point_like and is_valid_flux
-    if is_point_like and is_valid_flux:
+    passed_all = is_point_like and (is_valid_flux is not False)
+    if is_point_like and is_valid_flux is not False:
         morphology_verdict = "POINT-LIKE"
     elif not is_point_like:
         morphology_verdict = "RESOLVED / EXTENDED"

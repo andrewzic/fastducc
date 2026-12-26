@@ -310,25 +310,61 @@ def _ensure_cube_order(cube: np.ndarray) -> Tuple[np.ndarray, bool]:
         return np.transpose(cube, (1, 2, 0)), True
     return cube, False
 
-def _harmonic_sum_cube(pow_cube_ynxnf: np.ndarray, nharm: int) -> List[np.ndarray]:
+def _harmonic_sum_cube(
+    pow_cube_ynxnf: np.ndarray,
+    nharm: int,
+    f_hz: Optional[np.ndarray] = None,
+) -> List[np.ndarray]:
     """
     Stretch-and-add harmonic summing:
-      S_h(y,x,k) = sum_{m=1..h} P(y,x, m*k)
+      S_h(y,x,k) = sum_{m=1..h} P(y,x, idx(m * f_k))
+    When ``f_hz`` starts above 0 Hz, harmonic bins are mapped onto nearest
+    frequency bins rather than assuming DC-anchored index multiplication.
     Returns list [S_1, ..., S_nharm], each shaped (Ny,Nx,Nk_h).
     """
     Ny, Nx, Nf = pow_cube_ynxnf.shape
     out = []
     P = pow_cube_ynxnf.astype(np.float64, copy=False)   # keep numeric stability
+    dc_anchored = f_hz is None or Nf == 0 or abs(float(f_hz[0])) < 1e-12
 
+    if dc_anchored:
+        for h in range(1, nharm + 1):
+            Nk = Nf // h
+            if Nk <= 1:
+                out.append(np.zeros((Ny, Nx, 0), dtype=np.float64))
+                continue
+            accum = np.zeros((Ny, Nx, Nk), dtype=np.float64)
+            idx_base = np.arange(Nk, dtype=np.int64)
+            for m in range(1, h + 1):
+                accum += P[:, :, m * idx_base]
+            out.append(accum)
+        return out
+
+    freqs = np.asarray(f_hz, dtype=np.float64)
+    df = float(np.median(np.diff(freqs))) if Nf > 1 else 0.0
+    tol = 0.51 * df if df > 0.0 else 0.0
+    f_max = float(freqs[-1])
     for h in range(1, nharm + 1):
-        Nk = Nf // h
+        if h == 1:
+            out.append(P.copy())
+            continue
+        Nk = int(np.sum(h * freqs <= f_max + tol))
         if Nk <= 1:
             out.append(np.zeros((Ny, Nx, 0), dtype=np.float64))
             continue
         accum = np.zeros((Ny, Nx, Nk), dtype=np.float64)
-        idx_base = np.arange(Nk, dtype=np.int64)
+        base_f = freqs[:Nk]
         for m in range(1, h + 1):
-            accum += P[:, :, m * idx_base]
+            target = m * base_f
+            hi = np.clip(np.searchsorted(freqs, target, side="left"), 0, Nf - 1)
+            lo = np.clip(hi - 1, 0, Nf - 1)
+            choose_lo = np.abs(freqs[lo] - target) <= np.abs(freqs[hi] - target)
+            idx_m = np.where(choose_lo, lo, hi)
+            valid = np.abs(freqs[idx_m] - target) <= tol
+            if np.all(valid):
+                accum += P[:, :, idx_m]
+            elif np.any(valid):
+                accum[:, :, valid] += P[:, :, idx_m[valid]]
         out.append(accum)
     return out
 
@@ -368,7 +404,7 @@ def detect_periodicity_spatial_snr(
         raise ValueError("valid_mask must be shape (Ny, Nx)")
 
     # 3) Harmonic-summed stacks
-    Hcubes = _harmonic_sum_cube(cube_yx, nharm)
+    Hcubes = _harmonic_sum_cube(cube_yx, nharm, f_hz=f_hz)
 
     rows: List[Dict[str, Any]] = []
 
@@ -397,7 +433,10 @@ def detect_periodicity_spatial_snr(
                 if not np.isfinite(sigma) or sigma <= 0.0:
                     sigma = 1.0
 
-                snr_map = img / sigma
+                med = float(np.nanmedian(img[mask])) if np.any(mask) else 0.0
+                if not np.isfinite(med):
+                    med = 0.0
+                snr_map = (img - med) / sigma
             ys, xs = np.where((snr_map >= threshold_sigma) & mask)
             if ys.size == 0:
                 continue

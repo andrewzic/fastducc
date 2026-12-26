@@ -15,6 +15,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import List, Tuple, Any, Optional, Dict, Union
 import warnings
@@ -195,9 +196,10 @@ def compute_cubelet_geometry(
     phase_coord = SkyCoord(ra=ra0_deg * u.deg, dec=dec0_deg * u.deg)
     sep_deg = float(target_coord.separation(phase_coord).deg)
     if sep_deg > 15.0:
-        warnings.warn(f"Target coordinate is {sep_deg:.2f} deg from phase center (potential gnomonic distortion).")
+        warnings.warn(f"Target coordinate is {sep_deg:.2f} deg from phase centre (potential orthographic (SIN) distortion).")
 
-    dx_deg = (target_coord.ra.deg - ra0_deg) * math.cos(dec0_rad)
+    dra_deg = ((target_coord.ra.deg - ra0_deg + 180.0) % 360.0) - 180.0
+    dx_deg = dra_deg * math.cos(dec0_rad)
     dy_deg = target_coord.dec.deg - dec0_deg
     delta_x = (-dx_deg / pixscale_deg) if ra_sign < 0 else (dx_deg / pixscale_deg)
     delta_y = (dy_deg / pixscale_deg) if dec_sign > 0 else (-dy_deg / pixscale_deg)
@@ -1350,8 +1352,12 @@ def grid_ms_to_zarr(
     try:
         with table(f"{ms_ref}/SPECTRAL_WINDOW", readonly=True, ack=False) as t_spw:
             chan_freq = t_spw.getcell("CHAN_FREQ", 0)
-    except Exception:
-        pass
+    except Exception as exc:
+        if dm != 0.0:
+            raise RuntimeError(
+                f"Failed to read CHAN_FREQ from {ms_ref}/SPECTRAL_WINDOW for dm={dm}: {exc}"
+            ) from exc
+        logger.warning("Failed to read CHAN_FREQ from %s/SPECTRAL_WINDOW: %s", ms_ref, exc)
 
     max_delay_samps = 0
     if dm != 0.0 and chan_freq is not None and len(chan_freq) > 0 and time_info["dt_nominal"] > 0:
@@ -1914,7 +1920,12 @@ def make_dirty_cube(
             if chan_freq is not None and len(chan_freq) > 0:
                 hdr3d["RESTFRQ"] = float(np.mean(chan_freq))
                 hdr3d["FREQ"] = float(np.mean(chan_freq))
-    except Exception: pass
+    except Exception as exc:
+        if dm != 0.0:
+            raise RuntimeError(
+                f"Failed to read CHAN_FREQ from {ms_ref}/SPECTRAL_WINDOW for dm={dm}: {exc}"
+            ) from exc
+        logger.warning("Failed to read CHAN_FREQ from %s/SPECTRAL_WINDOW: %s", ms_ref, exc)
 
     max_delay_samps = 0
     if dm != 0.0 and chan_freq is not None and len(chan_freq) > 0 and time_info["dt_nominal"] > 0:

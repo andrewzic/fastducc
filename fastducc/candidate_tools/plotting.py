@@ -963,15 +963,22 @@ def save_candidate_summary(
     morph_str = ""
     if morph_res is not None:
         status_pt = "POINT-LIKE" if morph_res["is_point_like"] else "RESOLVED / EXTENDED"
-        status_flx = "Pass" if morph_res["is_valid_flux"] else "FAIL (Neg Trough)"
+        ivf = morph_res["is_valid_flux"]
+        if ivf is None:
+            flux_line = "Flux Quality: N/A"
+        else:
+            status_flx = "Pass" if ivf else "FAIL (Neg Trough)"
+            flux_line = (
+                f"Flux Quality: {status_flx}\n"
+                f"  On-Share: {morph_res['on_flux_share']:.2f} | On-SNR: {morph_res['on_snr']:.1f}"
+            )
         extra_morph = ""
         if "fwhm_eff_pix" in morph_res and morph_res["fwhm_eff_pix"] > 0:
             extra_morph = f" | FWHM: {morph_res['fwhm_eff_pix']:.1f}p"
         morph_str = (
             f"\nMorphology: {status_pt}\n"
             f"  HP Lag-1: {morph_res['hp_lag1']:.3f} | Sharp: {morph_res['sharpness']:.2f}{extra_morph}\n"
-            f"Flux Quality: {status_flx}\n"
-            f"  On-Share: {morph_res['on_flux_share']:.2f} | On-SNR: {morph_res['on_snr']:.1f}"
+            f"{flux_line}"
         )
     else:
         morph_str = "\nMorphology: NOT_EVALUATED"
@@ -1822,15 +1829,22 @@ def save_periodicity_candidate_summary(
         # Morphology & Flux Quality Status
         if morph_res is not None:
             status_pt = "POINT-LIKE" if morph_res["is_point_like"] else "RESOLVED / EXTENDED"
-            status_flx = "Pass" if morph_res["is_valid_flux"] else "FAIL (Neg Trough)"
+            ivf = morph_res["is_valid_flux"]
+            if ivf is None:
+                flux_line = "Flux Quality: N/A"
+            else:
+                status_flx = "Pass" if ivf else "FAIL (Neg Trough)"
+                flux_line = (
+                    f"Flux Quality: {status_flx}\n"
+                    f"  On-Share: {morph_res['on_flux_share']:.2f} | On-SNR: {morph_res['on_snr']:.1f}"
+                )
             extra_morph = ""
             if "fwhm_eff_pix" in morph_res and morph_res["fwhm_eff_pix"] > 0:
                 extra_morph = f" | FWHM: {morph_res['fwhm_eff_pix']:.1f}p"
             morph_str = (
                 f"\nMorphology: {status_pt}\n"
                 f"  HP Lag-1: {morph_res['hp_lag1']:.3f} | Sharp: {morph_res['sharpness']:.2f}{extra_morph}\n"
-                f"Flux Quality: {status_flx}\n"
-                f"  On-Share: {morph_res['on_flux_share']:.2f} | On-SNR: {morph_res['on_snr']:.1f}"
+                f"{flux_line}"
             )
         else:
             morph_str = "\nMorphology: NOT_EVALUATED"
@@ -2466,8 +2480,7 @@ def update_candidate_summary_with_dynspec(
                 ff_rx, ff_ry = cand_px_x, cand_px_y
             elif cand_pos is not None:
                 wx, wy = ff_wcs.world_to_pixel(cand_pos)
-                # Check if fullframe WCS Dec is inverted relative to standard imaging convention
-                ff_rx, ff_ry = wx, (ff_data.shape[0] - 1 - wy)
+                ff_rx, ff_ry = wx, wy
 
             if ff_rx is not None and ff_ry is not None:
                 ax_full.plot([ff_rx], [ff_ry], marker=reticle(which="rt"), ms=39, mec="black", mew=3.0, mfc="none")

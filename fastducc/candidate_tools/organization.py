@@ -180,7 +180,7 @@ def organize_candidate_outputs(
             if np.any(valid_comp_mask):
                 valid_comp_indices = np.where(valid_comp_mask)[0]
                 comp_coords = SkyCoord(comp_ra_arr[valid_comp_mask] * u.deg, comp_dec_arr[valid_comp_mask] * u.deg, frame="icrs")
-                idx_cand, idx_comp_valid, _, _ = cand_coords.search_around_sky(comp_coords, 35.0 * u.arcsec)
+                idx_comp_valid, idx_cand, _, _ = cand_coords.search_around_sky(comp_coords, 35.0 * u.arcsec)
                 for c_i, comp_v_i in zip(idx_cand, idx_comp_valid):
                     comp_matches_by_cand[int(c_i)].append(all_comp_rows[valid_comp_indices[comp_v_i]])
         except Exception as e:

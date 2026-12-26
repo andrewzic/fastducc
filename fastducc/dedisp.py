@@ -170,7 +170,8 @@ def get_dm_delays(freqs_hz: np.ndarray, dm_pccc: float, tsamp_s: float, align_to
         delays_s = K_DM * dm_pccc * (1.0 / freqs_ghz**2 - 1.0 / ref_ghz**2)
     elif align_to == "fmin":
         ref_ghz = fmin_ghz
-        delays_s = K_DM * dm_pccc * (1.0 / ref_ghz**2 - 1.0 / freqs_ghz**2)
+        # Signed non-positive delays so higher frequencies shift forward relative to fmin
+        delays_s = K_DM * dm_pccc * (1.0 / freqs_ghz**2 - 1.0 / ref_ghz**2)
     else:
         raise ValueError(f"Unknown align_to mode: {align_to}")
 
@@ -399,7 +400,7 @@ class BruteForceDedisperser:
         self.dm_pccc = float(dm_pccc)
         self.align_to = align_to
         self.delays = plan.get_channel_delays(self.dm_pccc, align_to=align_to)
-        self.max_delay = int(np.max(self.delays)) if len(self.delays) > 0 else 0
+        self.max_delay = int(np.max(np.abs(self.delays))) if len(self.delays) > 0 else 0
         self.nchan = len(self.delays)
         self.history: Optional[np.ndarray] = None
         self.wgt_history: Optional[np.ndarray] = None
@@ -461,6 +462,10 @@ class BruteForceDedisperser:
             return vis_chunk, wgt_chunk, self.plan.freqs_hz
 
         if use_history:
+            if np.any(self.delays < 0):
+                raise ValueError(
+                    "use_history=True requires causal non-negative delays (align_to='fmax')."
+                )
             # Streamed history buffer mode (Section 4.2 of spec)
             if iblock == 0 or self.history is None:
                 self.history = np.zeros((nbl, nchan, self.max_delay), dtype=vis_chunk.dtype)
@@ -494,10 +499,14 @@ class BruteForceDedisperser:
                 if d == 0:
                     valid_vis[:, ichan, :] = vis_chunk[:, ichan, :]
                     valid_wgt[:, ichan, :] = wgt_chunk[:, ichan, :]
-                elif d < nt:
+                elif 0 < d < nt:
                     valid_vis[:, ichan, :-d] = vis_chunk[:, ichan, d:]
                     valid_wgt[:, ichan, :-d] = wgt_chunk[:, ichan, d:]
                     # Trailing d samples remain 0 (weight=0)
+                elif -nt < d < 0:
+                    valid_vis[:, ichan, -d:] = vis_chunk[:, ichan, : nt + d]
+                    valid_wgt[:, ichan, -d:] = wgt_chunk[:, ichan, : nt + d]
+                    # Leading |d| samples remain 0 (weight=0)
                 else:
                     # Delay exceeds entire chunk length
                     valid_vis[:, ichan, :] = 0.0

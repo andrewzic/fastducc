@@ -1115,7 +1115,7 @@ class CandidateHDF5Writer:
             ff = arr.get("fullframe")
             if ff is not None and np.asarray(ff).size > 0:
                 ff_grp = self._h5.require_group("fullframes")
-                ff_grp.create_dataset(str(idx), data=np.asarray(ff, dtype=np.float16), **ckw)
+                ff_grp.create_dataset(str(idx), data=np.asarray(ff, dtype=np.float32), **ckw)
 
             ds_obj = arr.get("dynspec")
             if ds_obj is not None:
