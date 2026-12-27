@@ -902,3 +902,105 @@ def filter_ips_agn_candidates(
         filtered.append(cand)
 
     return filtered
+
+
+def nms_periodicity_candidates(
+    raw_rows: List[Dict[str, Any]],
+    *,
+    nms_radius: int = 10,
+    harmonic_tol_frac: float = 0.03,
+    sidelobe_nms_radius: Optional[int] = None,
+    sidelobe_freq_tol_bins: int = 2,
+    df_hz: Optional[float] = None,
+    kmin: int = 0,
+    max_harm: int = 8,
+    keep_top_k: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Two-tier greedy non-maximum suppression for periodicity search candidates.
+
+    Candidates are ranked by descending S/N (stable sort preserving caller tie order).
+    Each candidate is suppressed if it matches a higher-S/N accepted candidate under:
+      1. Local spatial + harmonic NMS: Chebyshev pixel distance ``<= nms_radius`` and
+         spin-frequency ratio within ``harmonic_tol_frac`` of an integer harmonic.
+      2. Frequency-matched PSF sidelobe suppression: Chebyshev pixel distance within
+         ``sidelobe_nms_radius`` (``None`` or ``< 0`` covers the full image; ``0``
+         disables) and exact spin-frequency or integer-harmonic match (``1 <= m <= max_harm``)
+         within ``m * sidelobe_freq_tol_bins`` frequency bins.
+    """
+    if not raw_rows or (keep_top_k is not None and int(keep_top_k) <= 0):
+        return []
+
+    ranked = sorted(raw_rows, key=lambda r: float(r["snr"]), reverse=True)
+    nms_r = int(nms_radius)
+    harm_tol = float(harmonic_tol_frac)
+    max_h = max(1, int(max_harm))
+    freq_tol_bins = max(0, int(sidelobe_freq_tol_bins))
+    kmin_i = int(kmin)
+    df_val = float(df_hz) if (df_hz is not None and np.isfinite(df_hz) and df_hz > 0.0) else None
+
+    if sidelobe_nms_radius is None or int(sidelobe_nms_radius) < 0:
+        sidelobe_full_frame = True
+        sidelobe_r = -1
+    else:
+        sidelobe_full_frame = False
+        sidelobe_r = int(sidelobe_nms_radius)
+
+    dedup_rows: List[Dict[str, Any]] = []
+    # Pre-extracted tuples for fast inner-loop checks: (y, x, f_hz, K_abs_or_None)
+    kept_meta: List[Tuple[int, int, float, Optional[int]]] = []
+
+    for row in ranked:
+        y_val = int(row["y"])
+        x_val = int(row["x"])
+        f0_val = float(row["f_hz"])
+        k_raw = row.get("k_idx")
+        k_abs = (kmin_i + int(k_raw)) if (k_raw is not None and kmin_i >= 0) else None
+
+        is_dup = False
+        for ky, kx, kf, kk in kept_meta:
+            cheb = max(abs(y_val - ky), abs(x_val - kx))
+            if f0_val >= kf:
+                f_hi, f_lo = f0_val, kf
+                k_hi, k_lo = k_abs, kk
+            else:
+                f_hi, f_lo = kf, f0_val
+                k_hi, k_lo = kk, k_abs
+
+            ratio = f_hi / max(1e-12, f_lo)
+            m = int(round(ratio))
+
+            # Tier 1: local beam/inner-sidelobe spatial + harmonic NMS
+            if nms_r >= 0 and cheb <= nms_r:
+                if abs(ratio - m) < harm_tol:
+                    is_dup = True
+                    break
+
+            # Tier 2: wide / full-frame frequency-matched PSF sidelobe suppression.
+            # For harmonics (m >= 2), also require ratio within harmonic_tol_frac so
+            # low-k bins cannot alias across half-integer ratios.
+            if (
+                (sidelobe_full_frame or (sidelobe_r > 0 and cheb <= sidelobe_r))
+                and (1 <= m <= max_h)
+                and (m == 1 or abs(ratio - m) < harm_tol)
+            ):
+                if k_hi is not None and k_lo is not None:
+                    if abs(k_hi - m * k_lo) <= m * freq_tol_bins:
+                        is_dup = True
+                        break
+                elif df_val is not None:
+                    if abs(f_hi - m * f_lo) <= (m * freq_tol_bins + 0.5) * df_val:
+                        is_dup = True
+                        break
+                else:
+                    if abs(f_hi - m * f_lo) <= 1e-3 * f_hi:
+                        is_dup = True
+                        break
+
+        if not is_dup:
+            dedup_rows.append(row)
+            kept_meta.append((y_val, x_val, f0_val, k_abs))
+            if keep_top_k is not None and len(dedup_rows) >= int(keep_top_k):
+                break
+
+    return dedup_rows

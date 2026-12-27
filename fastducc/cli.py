@@ -163,6 +163,19 @@ def build_cli_periodicity(argv: Sequence[str] | None = None) -> argparse.Namespa
     p.add_argument("--threshold-sigma", type=float, default=7.0)
     p.add_argument("--nharm", type=int, default=2, help="Number of harmonics to sum (default: 2)")
     p.add_argument("--keep-top-k", type=int, default=None)
+    p.add_argument("--nms-radius", type=int, default=10, help="Local spatial NMS radius in pixels (default: 10)")
+    p.add_argument(
+        "--sidelobe-nms-radius",
+        type=int,
+        default=-1,
+        help="Spatial radius in pixels for frequency-matched PSF sidelobe NMS (<0: full frame, 0: disabled; default: -1)",
+    )
+    p.add_argument(
+        "--sidelobe-freq-tol-bins",
+        type=int,
+        default=2,
+        help="Spin-frequency bin tolerance for PSF sidelobe NMS (default: 2)",
+    )
     p.add_argument("--spatial-estimator", choices=["clipped_rms", "mad"], default="clipped_rms")
     p.add_argument("--clip-sigma", type=float, default=3.0)
 

@@ -381,6 +381,9 @@ def detect_periodicity_spatial_snr(
     keep_top_k: Optional[int] = None,
     use_local_threshold: bool = True,
     local_window_size: int = 64,
+    nms_radius: int = 10,
+    sidelobe_nms_radius: Optional[int] = None,
+    sidelobe_freq_tol_bins: int = 2,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, np.ndarray]]:
     """
     Spatial S/N peak finding on (l,m,f) spin-frequency cubes with harmonic summing.
@@ -455,13 +458,25 @@ def detect_periodicity_spatial_snr(
                     "f_hz": f0,
                     "period_s": float(P0),
                     "nharm_used": int(h),
+                    "k_idx": int(k),
                     "algo": "periodicity",
                 })
 
-    # 5) Optional Top-K
-    if keep_top_k is not None and len(rows) > keep_top_k:
-        order = np.argsort([r["snr"] for r in rows])[::-1]
-        rows = [rows[i] for i in order[:keep_top_k]]
+    # 5) Spatial + frequency-matched PSF sidelobe NMS and Top-K cap
+    from fastducc.filters import nms_periodicity_candidates
+
+    df_hz = float(np.median(np.diff(f_hz))) if Nf > 1 else None
+    kmin_est = int(round(float(f_hz[0]) / df_hz)) if (df_hz is not None and df_hz > 0.0 and Nf > 0) else 0
+    rows = nms_periodicity_candidates(
+        rows,
+        nms_radius=int(nms_radius),
+        sidelobe_nms_radius=sidelobe_nms_radius,
+        sidelobe_freq_tol_bins=int(sidelobe_freq_tol_bins),
+        df_hz=df_hz,
+        kmin=max(0, kmin_est),
+        max_harm=max(nharm, 8),
+        keep_top_k=keep_top_k,
+    )
 
     return rows, {}
 

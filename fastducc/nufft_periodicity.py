@@ -796,7 +796,10 @@ def run_periodicity(args=None) -> str:
             spatial_estimator=str(args.spatial_estimator),
             clip_sigma=float(args.clip_sigma),
             keep_top_k=(int(args.keep_top_k) if args.keep_top_k is not None else None),
-            valid_mask=None
+            valid_mask=None,
+            nms_radius=int(getattr(args, "nms_radius", 10)),
+            sidelobe_nms_radius=getattr(args, "sidelobe_nms_radius", None),
+            sidelobe_freq_tol_bins=int(getattr(args, "sidelobe_freq_tol_bins", 2)),
         )
 
         # annotate with WCS (adds l,m, ra/dec, srcname)

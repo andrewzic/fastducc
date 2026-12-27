@@ -673,6 +673,9 @@ def _run_stage234_gpu(
     taper_gap_thresh_s: float = 5.0,
     taper_min_samples: int = 16,
     tsamp: Optional[float] = None,
+    nms_radius: int = 10,
+    sidelobe_nms_radius: Optional[int] = None,
+    sidelobe_freq_tol_bins: int = 2,
 ) -> Dict[str, Any]:
     """Execute zero-copy Stage 2/3/4 directly on GPU buffers."""
     _ensure_periodicity_importable()
@@ -967,6 +970,9 @@ def _run_stage234_gpu(
                 use_local_threshold=bool(use_local_threshold),
                 local_window_size=int(local_window_size),
                 keep_top_k=keep_top_k,
+                nms_radius=int(nms_radius),
+                sidelobe_nms_radius=sidelobe_nms_radius,
+                sidelobe_freq_tol_bins=int(sidelobe_freq_tol_bins),
             )
             t_stage4 = time.time() - t_stage4_start
 
@@ -1101,6 +1107,9 @@ def _run_stage234_cpu(
     taper_gap_thresh_s: float = 5.0,
     taper_min_samples: int = 16,
     tsamp: Optional[float] = None,
+    nms_radius: int = 10,
+    sidelobe_nms_radius: Optional[int] = None,
+    sidelobe_freq_tol_bins: int = 2,
 ) -> Dict[str, Any]:
     """Execute CPU fallback Stage 2/3/4 from a host :class:`RaggedDGAStore`."""
     _ensure_periodicity_importable()
@@ -1272,6 +1281,9 @@ def _run_stage234_cpu(
             local_window_size=int(local_window_size),
             keep_top_k=keep_top_k,
             cache_path=power_mmap_path,
+            nms_radius=int(nms_radius),
+            sidelobe_nms_radius=sidelobe_nms_radius,
+            sidelobe_freq_tol_bins=int(sidelobe_freq_tol_bins),
         )
         t_stage4 = time.time() - t_stage4_start
 
@@ -1424,6 +1436,9 @@ def run_gpu_nufft_from_store(
     taper_beta: float = 6.0,
     taper_gap_thresh_s: float = 5.0,
     taper_min_samples: int = 16,
+    nms_radius: int = 10,
+    sidelobe_nms_radius: Optional[int] = None,
+    sidelobe_freq_tol_bins: int = 2,
 ) -> Dict[str, Any]:
     """
     Execute zero-copy Stage 2 (temporal NUFFT), Stage 3 (batched 2D C2R power
@@ -1498,6 +1513,9 @@ def run_gpu_nufft_from_store(
             taper_gap_thresh_s=float(taper_gap_thresh_s),
             taper_min_samples=int(taper_min_samples),
             tsamp=float(merged_attrs["tsamp"]) if "tsamp" in merged_attrs else dt,
+            nms_radius=int(nms_radius),
+            sidelobe_nms_radius=sidelobe_nms_radius,
+            sidelobe_freq_tol_bins=int(sidelobe_freq_tol_bins),
         )
 
     host_store = gpu_store_to_host_ragged(
@@ -1549,6 +1567,9 @@ def run_gpu_nufft_from_store(
         taper_gap_thresh_s=float(taper_gap_thresh_s),
         taper_min_samples=int(taper_min_samples),
         tsamp=float(merged_attrs["tsamp"]) if "tsamp" in merged_attrs else dt,
+        nms_radius=int(nms_radius),
+        sidelobe_nms_radius=sidelobe_nms_radius,
+        sidelobe_freq_tol_bins=int(sidelobe_freq_tol_bins),
     )
 
 
