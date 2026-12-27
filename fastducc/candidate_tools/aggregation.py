@@ -23,12 +23,6 @@ import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from matplotlib.offsetbox import AnchoredText
 
-try:
-    from ligo.skymap.plot.marker import reticle
-except Exception:
-    def reticle(which='rt'):
-        return 'o'
-
 logger = logging.getLogger(__name__)
 
 from fastducc.candidate_tools.utils import (
@@ -41,6 +35,7 @@ from fastducc.candidate_tools.utils import (
     _ensure_sexagesimal_on_rows,
     _split_list_str,
     _split_list_int,
+    reticle,
 )
 from fastducc.candidate_tools.clustering import _cluster_indices_by_sky
 from fastducc.candidate_tools.catalogues import annotate_observation_with_catalogues, annotate_observation_with_catalogs

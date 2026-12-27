@@ -232,3 +232,36 @@ def _stack_tables_or_empty(tables: List[Table]) -> Table:
     else:
         T["dm"] = np.zeros(len(T), dtype=float)
     return T
+
+
+def _fallback_reticle(
+    inner: float = 0.5,
+    outer: float = 1.0,
+    angle: float = 0.0,
+    which: str = "rt",
+):
+    """Build a matplotlib Path reticle marker when ligo.skymap is unavailable."""
+    import matplotlib.path as mpath
+
+    verts = []
+    codes = []
+    if "r" in which:
+        verts.extend([[inner, 0.0], [outer, 0.0]])
+        codes.extend([mpath.Path.MOVETO, mpath.Path.LINETO])
+    if "t" in which:
+        verts.extend([[0.0, inner], [0.0, outer]])
+        codes.extend([mpath.Path.MOVETO, mpath.Path.LINETO])
+    if "l" in which:
+        verts.extend([[-inner, 0.0], [-outer, 0.0]])
+        codes.extend([mpath.Path.MOVETO, mpath.Path.LINETO])
+    if "b" in which:
+        verts.extend([[0.0, -inner], [0.0, -outer]])
+        codes.extend([mpath.Path.MOVETO, mpath.Path.LINETO])
+    return mpath.Path(verts, codes)
+
+
+try:
+    from ligo.skymap.plot.marker import reticle
+except Exception:
+    reticle = _fallback_reticle
+

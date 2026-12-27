@@ -33,16 +33,10 @@ from astropy.io import fits
 from astropy.time import Time
 from astropy.nddata import Cutout2D
 
-try:
-    from ligo.skymap.plot.marker import reticle
-except Exception:
-    def reticle(which='rt'):
-        return 'o'
-
 from fastducc import wcs as ducc_wcs
 from fastducc.filters import is_zero_flux_candidate
 from fastducc import kernels
-from fastducc.candidate_tools.utils import parse_candidate_filename
+from fastducc.candidate_tools.utils import parse_candidate_filename, reticle
 from fastducc.candidate_tools.snippets import compute_candidate_local_rms
 
 _CONTINUUM_IMAGE_CACHE: Dict[str, tuple[np.ndarray, WCS, str]] = {}
