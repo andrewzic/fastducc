@@ -21,11 +21,13 @@ Standardises:
 
 from __future__ import annotations
 
+import getpass
 import inspect
 import logging
 import os
 import re
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 logger = logging.getLogger("fastducc.dask_utils")
@@ -154,6 +156,47 @@ def resolve_dask_log_directory(
     return target
 
 
+def resolve_scratch_dir(explicit_dir: str | None = None) -> str:
+    """
+    Resolve a cluster-aware scratch directory root.
+
+    Priority order:
+      1. ``explicit_dir`` (if provided)
+      2. ``GLOBAL_SCRATCH_DIR``, ``DASK_TEMP_DIRECTORY``, or ``DASK_TEMPORARY_DIRECTORY``
+      3. ``JOBFS`` or ``LOCALDIR`` (if set and writable)
+      4. ``/aphid/scratch-3month/<user>/lotrun_periodicity`` (if ``/aphid/scratch-3month`` is accessible)
+      5. ``/scratch3/<user>/lotrun/scratch/lotrun_periodicity`` (if ``/scratch3/<user>/lotrun`` exists)
+      6. ``tempfile.gettempdir()``
+    """
+    if explicit_dir is not None and str(explicit_dir).strip():
+        return os.path.abspath(os.path.expanduser(str(explicit_dir).strip()))
+
+    for env_var in ("GLOBAL_SCRATCH_DIR", "DASK_TEMP_DIRECTORY", "DASK_TEMPORARY_DIRECTORY"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            return os.path.abspath(os.path.expanduser(val))
+
+    for env_var in ("JOBFS", "LOCALDIR"):
+        val = os.environ.get(env_var, "").strip()
+        if val and os.path.isdir(val) and os.access(val, os.W_OK):
+            return os.path.abspath(val)
+
+    user = os.environ.get("USER", "").strip() or getpass.getuser()
+
+    aphid_root = "/aphid/scratch-3month"
+    aphid_user = os.path.join(aphid_root, user)
+    if (os.path.isdir(aphid_user) and os.access(aphid_user, os.W_OK)) or (
+        os.path.isdir(aphid_root) and os.access(aphid_root, os.W_OK)
+    ):
+        return os.path.join(aphid_user, "lotrun_periodicity")
+
+    scratch3_lotrun = os.path.join("/scratch3", user, "lotrun")
+    if os.path.isdir(scratch3_lotrun) and os.access(scratch3_lotrun, os.W_OK):
+        return os.path.join(scratch3_lotrun, "scratch", "lotrun_periodicity")
+
+    return tempfile.gettempdir()
+
+
 def setup_slurm_cluster(
     queue: Optional[str] = None,
     account: Optional[str] = None,
@@ -170,6 +213,7 @@ def setup_slurm_cluster(
     adaptive: bool = True,
     allowed_failures: int = 25,
     target_duration: str = "3600s",
+    scratch_dir: Optional[str] = None,
 ) -> Any:
     """
     Construct and configure a dynamic dask_jobqueue.SLURMCluster with:
@@ -198,7 +242,7 @@ def setup_slurm_cluster(
         scheduler_opts["interface"] = interface
 
     # Standard prologue across fastducc transient & periodicity searches
-    scratch_root = os.environ.get("GLOBAL_SCRATCH_DIR") or "/aphid/scratch-3month/azic/lotrun_periodicity"
+    scratch_root = resolve_scratch_dir(scratch_dir)
     dask_local_scratch = os.path.join(scratch_root, "dask_spill")
     numba_cache_dir = os.path.join(scratch_root, "numba_cache")
     astropy_cache_dir = os.path.join(scratch_root, "astropy_cache")
@@ -320,6 +364,7 @@ def get_dask_client(
     dask_scheduler: str = "processes",
     allowed_failures: int = 25,
     target_duration: str = "3600s",
+    scratch_dir: Optional[str] = None,
 ) -> Tuple[Any, Optional[Any]]:
     """
     Unified entrypoint to initialise a Dask Client + Cluster across FastDUCC
@@ -374,6 +419,7 @@ def get_dask_client(
             adaptive=True,
             allowed_failures=allowed_failures,
             target_duration=target_duration,
+            scratch_dir=scratch_dir,
         )
         client = Client(cluster)
         return client, cluster
@@ -382,8 +428,12 @@ def get_dask_client(
         if LocalCluster is None:
             raise ImportError("dask.distributed LocalCluster is not available.")
         n_w = min(int(local_workers), max(1, os.cpu_count() or 4))
-        scratch_root = os.environ.get("GLOBAL_SCRATCH_DIR") or "/aphid/scratch-3month/azic/lotrun_periodicity"
-        dask_spill_dir = os.environ.get("JOBFS") or os.path.join(scratch_root, "dask_spill")
+        scratch_root = resolve_scratch_dir(scratch_dir)
+        jobfs = os.environ.get("JOBFS", "").strip()
+        if not scratch_dir and jobfs and os.path.isdir(jobfs) and os.access(jobfs, os.W_OK):
+            dask_spill_dir = jobfs
+        else:
+            dask_spill_dir = os.path.join(scratch_root, "dask_spill")
         os.makedirs(dask_spill_dir, exist_ok=True)
         mem_limit = local_memory_limit
         if str(mem_limit).strip() in ("0", "none", "None", ""):
