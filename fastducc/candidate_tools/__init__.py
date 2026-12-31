@@ -65,3 +65,16 @@ from fastducc.candidate_tools.aggregation import (
 from fastducc.candidate_tools.organization import (
     organize_candidate_outputs,
 )
+from fastducc.candidate_tools.position_fit import (
+    POS_FIT_META_FIELDS,
+    DS_POS_META_FIELDS,
+    ALL_POS_REFINE_FIELDS,
+    PositionFitResult,
+    fit_position_2d_gaussian,
+    extract_pos_fit_dict,
+    has_populated_position_fit,
+    resolve_extraction_position,
+    dynspec_position_matches,
+    overlay_position_markers,
+    format_position_summary_lines,
+)

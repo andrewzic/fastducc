@@ -84,6 +84,21 @@ from fastducc.candidate_store import (
     consolidate_candidate_h5,
     is_valid_candidates_h5,
     materialize_candidate_products_from_h5,
+    update_candidate_h5_metadata,
+    refine_candidate_h5_positions,
+)
+from fastducc.candidate_tools.position_fit import (
+    POS_FIT_META_FIELDS,
+    DS_POS_META_FIELDS,
+    ALL_POS_REFINE_FIELDS,
+    PositionFitResult,
+    fit_position_2d_gaussian,
+    extract_pos_fit_dict,
+    has_populated_position_fit,
+    resolve_extraction_position,
+    dynspec_position_matches,
+    overlay_position_markers,
+    format_position_summary_lines,
 )
 
 __all__ = [
@@ -103,6 +118,20 @@ __all__ = [
     "consolidate_candidate_h5",
     "is_valid_candidates_h5",
     "materialize_candidate_products_from_h5",
+    "update_candidate_h5_metadata",
+    "refine_candidate_h5_positions",
+    # 2D Gaussian sub-pixel position refinement
+    "POS_FIT_META_FIELDS",
+    "DS_POS_META_FIELDS",
+    "ALL_POS_REFINE_FIELDS",
+    "PositionFitResult",
+    "fit_position_2d_gaussian",
+    "extract_pos_fit_dict",
+    "has_populated_position_fit",
+    "resolve_extraction_position",
+    "dynspec_position_matches",
+    "overlay_position_markers",
+    "format_position_summary_lines",
     # Table serialization & conversions
     "candidates_to_astropy_table",
     "candidates_to_astropy_table_periodicity",

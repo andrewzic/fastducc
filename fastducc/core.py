@@ -13,11 +13,17 @@ from fastducc.candidate_store import (
     CandidateHDF5Writer,
     DynamicSpectrum,
     Lightcurve,
+    _build_cutout_wcs,
     build_trial_h5_path,
     is_valid_candidates_h5,
     lightcurve_from_dynspec,
     merge_candidate_h5,
     normalise_beam,
+)
+from fastducc.candidate_tools.position_fit import (
+    fit_position_2d_gaussian,
+    has_populated_position_fit,
+    resolve_extraction_position,
 )
 from astropy.coordinates import SkyCoord
 import astropy.units as u
@@ -262,6 +268,15 @@ def finalise_welford_parallel(
                     cand["scan_id"] = sid
                     cand["dm"] = dm_val
                     cand["origin_ms"] = os.path.basename(cfg.msname)
+
+                _refine_candidate_positions_from_image(
+                    annotated_var,
+                    image_2d=std_map_scan,
+                    wcs_full=wcs_full,
+                    spatial_size=50,
+                    allow_negative=False,
+                    method_label="variance",
+                )
                 
                 var_root = os.path.join(cfg.candidates_dir, f"{cfg.ms_base}_scan_{sid}{dm_suffix}_var")
                 t_var = candidates.candidates_to_astropy_table(annotated_var)
@@ -305,6 +320,15 @@ def finalise_welford_parallel(
             for cand in annotated_var:
                 cand["dm"] = dm_val
                 cand["origin_ms"] = os.path.basename(cfg.msname)
+
+            _refine_candidate_positions_from_image(
+                annotated_var,
+                image_2d=std_map_full,
+                wcs_full=wcs_full,
+                spatial_size=50,
+                allow_negative=False,
+                method_label="variance",
+            )
 
             var_root = f"{cfg.all_prefix_root}{scan_tag}{dm_suffix}_var"
             t_var = candidates.candidates_to_astropy_table(annotated_var)
@@ -432,6 +456,72 @@ def _cfg_pol_label(cfg: Config) -> str:
     return str(getattr(cfg, "single_pol", "XX"))
 
 
+def _refine_candidate_positions_from_image(
+    cands: list[dict],
+    *,
+    image_2d: np.ndarray | None = None,
+    frame_getter=None,
+    wcs_full=None,
+    spatial_size: int = 50,
+    allow_negative: bool = False,
+    method_label: str = "",
+) -> None:
+    """Fit a local 2D Gaussian to each candidate's exemplar cutout and attach refined coordinates."""
+    if not cands or wcs_full is None:
+        return
+    half = int(spatial_size) // 2
+    for cand in cands:
+        if has_populated_position_fit(cand):
+            continue
+        x = int(cand.get("x", -1))
+        y = int(cand.get("y", -1))
+        if x < 0 or y < 0:
+            continue
+        frame = frame_getter(cand) if frame_getter is not None else image_2d
+        if frame is None:
+            continue
+        cut = _extract_2d_cutout(frame, x, y, spatial_size=spatial_size)
+        w_cut = _build_cutout_wcs(wcs_full, x0=x, y0=y, cutout_size=spatial_size)
+        ra_det = cand.get("ra_deg")
+        dec_det = cand.get("dec_deg")
+        if ra_det is None and "ra_rad" in cand:
+            ra_det = float(np.degrees(cand["ra_rad"]))
+        if dec_det is None and "dec_rad" in cand:
+            dec_det = float(np.degrees(cand["dec_rad"]))
+        fit_res = fit_position_2d_gaussian(
+            cut,
+            w_cut,
+            x0=float(half),
+            y0=float(half),
+            ra_det_deg=ra_det,
+            dec_det_deg=dec_det,
+            allow_negative=allow_negative,
+        )
+        cand.update(fit_res.to_metadata_dict())
+        if not fit_res.pos_fit_ok:
+            logger.warning(
+                "2D Gaussian position fit failed for %s [%s] (status=%s); will fall back to detection position.",
+                cand.get("srcname", f"({x},{y})"),
+                method_label or "transient",
+                fit_res.pos_fit_status,
+            )
+
+
+def _boxcar_exemplar_frame(cube: np.ndarray, cand: dict) -> np.ndarray:
+    """Return the exact winning boxcar-width 2D detection frame for *cand*."""
+    n_t = cube.shape[0]
+    w = max(1, int(cand.get("width_samples", 1)))
+    if "t0_idx" in cand:
+        t0_idx = int(cand["t0_idx"])
+    else:
+        cidx = int(cand.get("center_idx", 0))
+        t0_idx = max(0, min(cidx - (w // 2), n_t - w))
+    t_center_idx = max(0, min(t0_idx + (w // 2), n_t - 1))
+    if w > 1:
+        return np.mean(cube[max(0, t0_idx) : min(n_t, t0_idx + w)], axis=0)
+    return cube[t_center_idx]
+
+
 def _write_obs_variance_h5(
     *,
     cfg: Config,
@@ -453,13 +543,30 @@ def _write_obs_variance_h5(
     wcs_full = _build_cfg_wcs_full(cfg)
     origin_ms = os.path.basename(cfg.msname)
 
+    _refine_candidate_positions_from_image(
+        annotated_var,
+        image_2d=std_map_full,
+        wcs_full=wcs_full,
+        spatial_size=spatial_size,
+        allow_negative=False,
+        method_label="variance",
+    )
+
     obs_dynspecs: dict[str, DynamicSpectrum] = {}
     if cfg.msname and os.path.exists(cfg.msname):
         targets = []
+        target_pos_meta: dict[str, tuple[float, float, str]] = {}
         for cand in annotated_var:
-            ra_deg = float(cand.get("ra_deg", np.degrees(cand["ra_rad"])))
-            dec_deg = float(cand.get("dec_deg", np.degrees(cand["dec_rad"])))
-            targets.append({"id": cand["srcname"], "ra_deg": ra_deg, "dec_deg": dec_deg})
+            ds_ra, ds_dec, ds_src = resolve_extraction_position(
+                cand,
+                label=str(cand.get("srcname", "")),
+                logger_obj=logger,
+            )
+            cand["ds_ra_deg"] = ds_ra
+            cand["ds_dec_deg"] = ds_dec
+            cand["ds_pos_source"] = ds_src
+            targets.append({"id": cand["srcname"], "ra_deg": ds_ra, "dec_deg": ds_dec})
+            target_pos_meta[str(cand["srcname"])] = (ds_ra, ds_dec, ds_src)
         pol_str = _cfg_pol_label(cfg)
         min_uv_m = float(getattr(cfg, "min_uv_distance_m", 0.0) or 0.0)
         raw_ds = dynspec.extract_phased_dynamic_spectra_from_ms(
@@ -470,11 +577,15 @@ def _write_obs_variance_h5(
             min_uv_distance_m=min_uv_m,
         )
         for cid, ds_res in raw_ds.items():
+            ds_ra, ds_dec, ds_src = target_pos_meta.get(str(cid), (float("nan"), float("nan"), ""))
             obs_dynspecs[str(cid)] = DynamicSpectrum(
                 data=np.asarray(ds_res["data"], dtype=np.float32),
                 time=np.asarray(ds_res["time"], dtype=np.float64),
                 freq=np.asarray(ds_res["freq"], dtype=np.float64),
                 time_raw=np.asarray(ds_res["time_raw"], dtype=np.float64),
+                ds_ra_deg=ds_ra,
+                ds_dec_deg=ds_dec,
+                ds_pos_source=ds_src,
             )
 
     cand_metas = []
@@ -647,26 +758,33 @@ def _extract_chunk_dynspecs_for_candidates(
         return {}
 
     unique_targets: dict[str, dict] = {}
+    target_pos_meta: dict[str, tuple[float, float, str]] = {}
     t_lo, t_hi = times[0], times[-1]
     for cand in cands:
         t_c = cand.get("time_center")
         if t_c is None or not (t_lo <= t_c <= t_hi):
             continue
         srcname = cand.get("srcname")
-        if not srcname or srcname in unique_targets:
+        if not srcname:
             continue
-        if "ra_rad" in cand and "dec_rad" in cand:
-            unique_targets[srcname] = {
-                "id": srcname,
-                "ra_rad": float(cand["ra_rad"]),
-                "dec_rad": float(cand["dec_rad"]),
-            }
-        elif "ra_deg" in cand and "dec_deg" in cand:
-            unique_targets[srcname] = {
-                "id": srcname,
-                "ra_deg": float(cand["ra_deg"]),
-                "dec_deg": float(cand["dec_deg"]),
-            }
+        ds_ra, ds_dec, ds_src = resolve_extraction_position(
+            cand,
+            label=str(srcname),
+            logger_obj=logger,
+        )
+        if not (np.isfinite(ds_ra) and np.isfinite(ds_dec)):
+            continue
+        cand["ds_ra_deg"] = ds_ra
+        cand["ds_dec_deg"] = ds_dec
+        cand["ds_pos_source"] = ds_src
+        if srcname in unique_targets:
+            continue
+        unique_targets[srcname] = {
+            "id": srcname,
+            "ra_deg": float(ds_ra),
+            "dec_deg": float(ds_dec),
+        }
+        target_pos_meta[str(srcname)] = (float(ds_ra), float(ds_dec), str(ds_src))
 
     if not unique_targets:
         return {}
@@ -677,7 +795,7 @@ def _extract_chunk_dynspecs_for_candidates(
         if getattr(cfg, "min_uv_distance_m", None) is not None
         else dynspec.DEFAULT_MIN_UV_DISTANCE_M
     )
-    return dynspec.extract_phased_dynamic_spectra_from_chunk(
+    raw_specs = dynspec.extract_phased_dynamic_spectra_from_chunk(
         times=times,
         chan_freq=chan_freq,
         vis_3d=vis_3d,
@@ -689,6 +807,13 @@ def _extract_chunk_dynspecs_for_candidates(
         pol=pol_label,
         min_uv_distance_m=min_uv_m,
     )
+    for cid, sp in raw_specs.items():
+        if cid in target_pos_meta:
+            ds_ra, ds_dec, ds_src = target_pos_meta[cid]
+            sp["ds_ra_deg"] = ds_ra
+            sp["ds_dec_deg"] = ds_dec
+            sp["ds_pos_source"] = ds_src
+    return raw_specs
 
 
 def _export_variance_chunk_products(
@@ -706,6 +831,15 @@ def _export_variance_chunk_products(
     """Generate lightcurves, cutouts, and optional snippets/plots for chunk variance candidates."""
     if not annotated_var:
         return
+    wcs_full = _build_cfg_wcs_full(cfg)
+    _refine_candidate_positions_from_image(
+        annotated_var,
+        image_2d=std_map_partial,
+        wcs_full=wcs_full,
+        spatial_size=50,
+        allow_negative=False,
+        method_label="variance",
+    )
     chunk_dynspecs = (
         _extract_chunk_dynspecs_for_candidates(cfg, times, chan_freq, vis_3d, wgt_3d, uvw_3d, annotated_var)
         if cfg.save_var_lightcurves
@@ -843,6 +977,16 @@ def _export_boxcar_chunk_products(
     """Generate lightcurves, cutouts, and optional snippets/plots for chunk boxcar candidates."""
     if not annotated:
         return
+    wcs_full = _build_cfg_wcs_full(cfg)
+    allow_neg_box = bool(getattr(cfg, "detect_negative", False)) or (_cfg_pol_label(cfg) == "V")
+    _refine_candidate_positions_from_image(
+        annotated,
+        frame_getter=lambda c: _boxcar_exemplar_frame(cube, c),
+        wcs_full=wcs_full,
+        spatial_size=50,
+        allow_negative=allow_neg_box,
+        method_label="boxcar",
+    )
     chunk_dynspecs = (
         _extract_chunk_dynspecs_for_candidates(cfg, times, chan_freq, vis_3d, wgt_3d, uvw_3d, annotated)
         if cfg.save_box_lightcurves
@@ -1118,6 +1262,15 @@ def _process_variance_chunk_dm(
                         ips_radius_arcsec=cfg.ips_match_radius_arcsec,
                     )
 
+                _refine_candidate_positions_from_image(
+                    annotated_var,
+                    image_2d=std_map_partial,
+                    wcs_full=_build_cfg_wcs_full(cfg),
+                    spatial_size=50,
+                    allow_negative=False,
+                    method_label="variance",
+                )
+
                 t_var = candidates.candidates_to_astropy_table(annotated_var)
                 candidates.save_candidates_table(
                     t_var,
@@ -1265,6 +1418,18 @@ def _process_boxcar_chunk_dm(
                     annotated, dm0_box_cands, racs_coords, psrcat_coords,
                     ips_thresh=cfg.ips_snr_ratio_threshold,
                     ips_radius_arcsec=cfg.ips_match_radius_arcsec,
+                )
+
+            host_cube_fit = get_host_cube() if (is_gpu_cube and get_host_cube is not None) else cube
+            if host_cube_fit is not None:
+                allow_neg_box = bool(getattr(cfg, "detect_negative", False)) or (_cfg_pol_label(cfg) == "V")
+                _refine_candidate_positions_from_image(
+                    annotated,
+                    frame_getter=lambda c: _boxcar_exemplar_frame(host_cube_fit, c),
+                    wcs_full=_build_cfg_wcs_full(cfg),
+                    spatial_size=50,
+                    allow_negative=allow_neg_box,
+                    method_label="boxcar",
                 )
 
             t_box = candidates.candidates_to_astropy_table(annotated)

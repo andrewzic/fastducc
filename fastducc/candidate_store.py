@@ -126,6 +126,25 @@ CANDIDATE_META_DTYPE = np.dtype(
         ("plan_bins", np.int32),
         ("spec_isolation_ratio", np.float32),
         ("spec_local_contrast", np.float32),
+        # Refined sub-pixel 2D Gaussian position fields
+        ("ra_fit_deg", np.float64),
+        ("dec_fit_deg", np.float64),
+        ("ra_fit_err_arcsec", np.float64),
+        ("dec_fit_err_arcsec", np.float64),
+        ("pos_fit_offset_arcsec", np.float64),
+        ("pos_fit_x_pix", np.float64),
+        ("pos_fit_y_pix", np.float64),
+        ("pos_fit_fwhm_maj_arcsec", np.float64),
+        ("pos_fit_fwhm_min_arcsec", np.float64),
+        ("pos_fit_pa_deg", np.float64),
+        ("pos_fit_amp", np.float32),
+        ("pos_fit_bg", np.float32),
+        ("pos_fit_ok", np.bool_),
+        ("pos_fit_status", "S32"),
+        # Dynamic spectrum extraction coordinate provenance
+        ("ds_ra_deg", np.float64),
+        ("ds_dec_deg", np.float64),
+        ("ds_pos_source", "S24"),
     ]
 )
 
@@ -544,6 +563,9 @@ class DynamicSpectrum:
     time: np.ndarray                  # float64 (Nt,)
     freq: np.ndarray                  # float64 (Nf,) [MHz]
     time_raw: Optional[np.ndarray] = None
+    ds_ra_deg: float = float("nan")
+    ds_dec_deg: float = float("nan")
+    ds_pos_source: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -553,6 +575,12 @@ class DynamicSpectrum:
         }
         if self.time_raw is not None:
             d["time_raw"] = self.time_raw
+        if np.isfinite(self.ds_ra_deg):
+            d["ds_ra_deg"] = float(self.ds_ra_deg)
+        if np.isfinite(self.ds_dec_deg):
+            d["ds_dec_deg"] = float(self.ds_dec_deg)
+        if self.ds_pos_source:
+            d["ds_pos_source"] = str(self.ds_pos_source)
         return d
 
 
@@ -877,6 +905,31 @@ class CandidateHDF5Writer:
             _safe_float(c.get("spec_local_contrast", arr.get("spec_local_contrast")), float("nan"))
         )
 
+        # Refined sub-pixel 2D Gaussian position fields
+        row["ra_fit_deg"] = _safe_float(c.get("ra_fit_deg"), float("nan"))
+        row["dec_fit_deg"] = _safe_float(c.get("dec_fit_deg"), float("nan"))
+        row["ra_fit_err_arcsec"] = _safe_float(c.get("ra_fit_err_arcsec"), float("nan"))
+        row["dec_fit_err_arcsec"] = _safe_float(c.get("dec_fit_err_arcsec"), float("nan"))
+        row["pos_fit_offset_arcsec"] = _safe_float(c.get("pos_fit_offset_arcsec"), float("nan"))
+        row["pos_fit_x_pix"] = _safe_float(c.get("pos_fit_x_pix"), float("nan"))
+        row["pos_fit_y_pix"] = _safe_float(c.get("pos_fit_y_pix"), float("nan"))
+        row["pos_fit_fwhm_maj_arcsec"] = _safe_float(c.get("pos_fit_fwhm_maj_arcsec"), float("nan"))
+        row["pos_fit_fwhm_min_arcsec"] = _safe_float(c.get("pos_fit_fwhm_min_arcsec"), float("nan"))
+        row["pos_fit_pa_deg"] = _safe_float(c.get("pos_fit_pa_deg"), float("nan"))
+        row["pos_fit_amp"] = np.float32(_safe_float(c.get("pos_fit_amp"), float("nan")))
+        row["pos_fit_bg"] = np.float32(_safe_float(c.get("pos_fit_bg"), float("nan")))
+        raw_ok = c.get("pos_fit_ok", False)
+        if isinstance(raw_ok, str):
+            row["pos_fit_ok"] = np.bool_(raw_ok.strip().lower() in ("true", "1", "yes", "t"))
+        else:
+            row["pos_fit_ok"] = np.bool_(bool(raw_ok))
+        row["pos_fit_status"] = _encode_fixed_str(c.get("pos_fit_status"), 32)
+
+        # Dynamic spectrum extraction coordinate provenance
+        row["ds_ra_deg"] = _safe_float(c.get("ds_ra_deg"), float("nan"))
+        row["ds_dec_deg"] = _safe_float(c.get("ds_dec_deg"), float("nan"))
+        row["ds_pos_source"] = _encode_fixed_str(c.get("ds_pos_source"), 24)
+
         # Preserve extra scalar/string provenance fields (e.g. beams_all, dm_all, psrcat_match_name)
         extra_payload: Dict[str, Any] = {}
         _skip_keys = _META_FIELD_NAMES | {
@@ -1127,6 +1180,15 @@ class CandidateHDF5Writer:
                     d_grp.create_dataset("freq", data=np.asarray(ds_dict["freq"], dtype=np.float64))
                     if ds_dict.get("time_raw") is not None:
                         d_grp.create_dataset("time_raw", data=np.asarray(ds_dict["time_raw"], dtype=np.float64))
+                    ds_ra = _safe_float(ds_dict.get("ds_ra_deg", ds_dict.get("ra_deg")), float("nan"))
+                    ds_dec = _safe_float(ds_dict.get("ds_dec_deg", ds_dict.get("dec_deg")), float("nan"))
+                    ds_src = _decode_fixed_str(ds_dict.get("ds_pos_source", ""))
+                    if np.isfinite(ds_ra):
+                        d_grp.attrs["ds_ra_deg"] = float(ds_ra)
+                    if np.isfinite(ds_dec):
+                        d_grp.attrs["ds_dec_deg"] = float(ds_dec)
+                    if ds_src:
+                        d_grp.attrs["ds_pos_source"] = ds_src
 
             snip = arr.get("snippet")
             if isinstance(snip, dict) and snip.get("snippet_cube") is not None:
@@ -1365,6 +1427,78 @@ class CandidateRecord:
     @property
     def spec_local_contrast(self) -> float:
         return float(self._meta.get("spec_local_contrast", float("nan")))
+
+    # --- Refined 2D Gaussian position & dynspec coordinate provenance ---
+    @property
+    def ra_fit_deg(self) -> float:
+        return _safe_float(self._meta.get("ra_fit_deg"), float("nan"))
+
+    @property
+    def dec_fit_deg(self) -> float:
+        return _safe_float(self._meta.get("dec_fit_deg"), float("nan"))
+
+    @property
+    def ra_fit_err_arcsec(self) -> float:
+        return _safe_float(self._meta.get("ra_fit_err_arcsec"), float("nan"))
+
+    @property
+    def dec_fit_err_arcsec(self) -> float:
+        return _safe_float(self._meta.get("dec_fit_err_arcsec"), float("nan"))
+
+    @property
+    def pos_fit_offset_arcsec(self) -> float:
+        return _safe_float(self._meta.get("pos_fit_offset_arcsec"), float("nan"))
+
+    @property
+    def pos_fit_x_pix(self) -> float:
+        return _safe_float(self._meta.get("pos_fit_x_pix"), float("nan"))
+
+    @property
+    def pos_fit_y_pix(self) -> float:
+        return _safe_float(self._meta.get("pos_fit_y_pix"), float("nan"))
+
+    @property
+    def pos_fit_fwhm_maj_arcsec(self) -> float:
+        return _safe_float(self._meta.get("pos_fit_fwhm_maj_arcsec"), float("nan"))
+
+    @property
+    def pos_fit_fwhm_min_arcsec(self) -> float:
+        return _safe_float(self._meta.get("pos_fit_fwhm_min_arcsec"), float("nan"))
+
+    @property
+    def pos_fit_pa_deg(self) -> float:
+        return _safe_float(self._meta.get("pos_fit_pa_deg"), float("nan"))
+
+    @property
+    def pos_fit_amp(self) -> float:
+        return _safe_float(self._meta.get("pos_fit_amp"), float("nan"))
+
+    @property
+    def pos_fit_bg(self) -> float:
+        return _safe_float(self._meta.get("pos_fit_bg"), float("nan"))
+
+    @property
+    def pos_fit_ok(self) -> bool:
+        val = self._meta.get("pos_fit_ok", False)
+        if isinstance(val, str):
+            return val.strip().lower() in ("true", "1", "yes", "t")
+        return bool(val)
+
+    @property
+    def pos_fit_status(self) -> str:
+        return _decode_fixed_str(self._meta.get("pos_fit_status", ""))
+
+    @property
+    def ds_ra_deg(self) -> float:
+        return _safe_float(self._meta.get("ds_ra_deg"), float("nan"))
+
+    @property
+    def ds_dec_deg(self) -> float:
+        return _safe_float(self._meta.get("ds_dec_deg"), float("nan"))
+
+    @property
+    def ds_pos_source(self) -> str:
+        return _decode_fixed_str(self._meta.get("ds_pos_source", ""))
 
     # --- Lazy-loaded array & WCS artefacts ---
     @property
@@ -1668,6 +1802,8 @@ class CandidateStore(Mapping):
             val = row[name]
             if isinstance(val, (bytes, np.bytes_)):
                 d[name] = _decode_fixed_str(val)
+            elif isinstance(val, (bool, np.bool_)):
+                d[name] = bool(val)
             elif isinstance(val, np.integer):
                 d[name] = int(val)
             elif isinstance(val, np.floating):
@@ -1791,6 +1927,9 @@ class CandidateStore(Mapping):
             time=np.asarray(grp["time"][:], dtype=np.float64),
             freq=np.asarray(grp["freq"][:], dtype=np.float64),
             time_raw=np.asarray(grp["time_raw"][:], dtype=np.float64) if "time_raw" in grp else None,
+            ds_ra_deg=_safe_float(_decode_h5_attr(grp.attrs.get("ds_ra_deg")), float("nan")),
+            ds_dec_deg=_safe_float(_decode_h5_attr(grp.attrs.get("ds_dec_deg")), float("nan")),
+            ds_pos_source=_decode_fixed_str(_decode_h5_attr(grp.attrs.get("ds_pos_source", ""))),
         )
 
     def _read_snippet(self, index: int) -> Optional[Dict[str, np.ndarray]]:
@@ -2220,6 +2359,206 @@ def _decode_h5_attr(val: Any) -> Any:
     return val
 
 
+def _upgrade_metadata_array(old_arr: np.ndarray) -> np.ndarray:
+    """Copy a legacy ``/metadata`` structured array into the current :data:`CANDIDATE_META_DTYPE`."""
+    n = int(old_arr.shape[0])
+    new_arr = np.zeros(n, dtype=CANDIDATE_META_DTYPE)
+    # Initialise float fields to NaN where appropriate so missing legacy fields do not look like 0.0
+    for fname in (
+        "ra_deg", "dec_deg", "time_center", "time_start", "time_end",
+        "period_s", "f_hz", "f_off_res", "duty_cycle",
+        "spec_isolation_ratio", "spec_local_contrast",
+        "ra_fit_deg", "dec_fit_deg", "ra_fit_err_arcsec", "dec_fit_err_arcsec",
+        "pos_fit_offset_arcsec", "pos_fit_x_pix", "pos_fit_y_pix",
+        "pos_fit_fwhm_maj_arcsec", "pos_fit_fwhm_min_arcsec", "pos_fit_pa_deg",
+        "pos_fit_amp", "pos_fit_bg", "ds_ra_deg", "ds_dec_deg",
+    ):
+        new_arr[fname] = np.nan
+    old_names = set(old_arr.dtype.names or ())
+    for fname in CANDIDATE_META_DTYPE.names or ():
+        if fname in old_names:
+            new_arr[fname] = old_arr[fname]
+    return new_arr
+
+
+def update_candidate_h5_metadata(
+    h5_path: Union[str, os.PathLike],
+    updates_by_index: Mapping[int, Mapping[str, Any]],
+) -> Path:
+    """Atomically update scalar ``/metadata`` fields for selected candidate indices.
+
+    Upgrades legacy ``/metadata`` structured dtypes transparently to
+    :data:`CANDIDATE_META_DTYPE` when adding newly introduced columns (such as
+    2D Gaussian position-refinement and dynamic spectrum coordinate provenance fields).
+    """
+    dest = Path(h5_path)
+    if not dest.is_file():
+        raise FileNotFoundError(f"Candidate HDF5 container not found: {dest}")
+    if not updates_by_index:
+        return dest
+
+    tmp_path = _make_temp_path(dest, suffix=".h5")
+    try:
+        shutil.copy2(str(dest), str(tmp_path))
+        with h5py.File(str(tmp_path), "r+") as f:
+            if "metadata" not in f:
+                raise ValueError(f"Invalid candidate HDF5 container (missing /metadata): {dest}")
+            raw_meta = f["metadata"][:]
+            n_cands = int(raw_meta.shape[0])
+            needs_upgrade = raw_meta.dtype != CANDIDATE_META_DTYPE
+            meta_arr = _upgrade_metadata_array(raw_meta) if needs_upgrade else raw_meta.copy()
+
+            for raw_idx, upd in updates_by_index.items():
+                idx = int(raw_idx)
+                if idx < 0 or idx >= n_cands:
+                    raise IndexError(
+                        f"Metadata update index {idx} out of range [0, {n_cands}) for {dest}"
+                    )
+                for field_name, val in upd.items():
+                    if field_name not in _META_FIELD_NAMES:
+                        continue
+                    f_dtype = CANDIDATE_META_DTYPE.fields[field_name][0]
+                    if f_dtype.kind == "S":
+                        meta_arr[idx][field_name] = _encode_fixed_str(val, f_dtype.itemsize)
+                    elif f_dtype == np.bool_:
+                        if isinstance(val, str):
+                            meta_arr[idx][field_name] = np.bool_(
+                                val.strip().lower() in ("true", "1", "yes", "t")
+                            )
+                        else:
+                            meta_arr[idx][field_name] = np.bool_(bool(val))
+                    elif np.issubdtype(f_dtype, np.integer):
+                        meta_arr[idx][field_name] = f_dtype.type(_safe_int(val, -1))
+                    else:
+                        meta_arr[idx][field_name] = f_dtype.type(_safe_float(val, float("nan")))
+
+            if needs_upgrade:
+                del f["metadata"]
+                f.create_dataset(
+                    "metadata",
+                    data=meta_arr,
+                    maxshape=(None,),
+                    chunks=(64,),
+                    dtype=CANDIDATE_META_DTYPE,
+                )
+            else:
+                f["metadata"][:] = meta_arr
+            f.flush()
+
+        os.replace(str(tmp_path), str(dest))
+        return dest
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _fit_record_position(
+    rec: CandidateRecord,
+    *,
+    cutout_override: Optional[np.ndarray] = None,
+    cutout_wcs_override: Optional[WCS] = None,
+    allow_negative: bool = False,
+    fit_kwargs: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run 2D Gaussian position refinement on a :class:`CandidateRecord`'s exemplar cutout."""
+    from fastducc.candidate_tools.position_fit import fit_position_2d_gaussian
+
+    cut = cutout_override if cutout_override is not None else rec.cutout
+    w_cut = cutout_wcs_override if cutout_wcs_override is not None else rec.cutout_wcs
+    if cut is None or w_cut is None:
+        return {
+            "ra_fit_deg": float("nan"),
+            "dec_fit_deg": float("nan"),
+            "ra_fit_err_arcsec": float("nan"),
+            "dec_fit_err_arcsec": float("nan"),
+            "pos_fit_offset_arcsec": float("nan"),
+            "pos_fit_x_pix": float("nan"),
+            "pos_fit_y_pix": float("nan"),
+            "pos_fit_fwhm_maj_arcsec": float("nan"),
+            "pos_fit_fwhm_min_arcsec": float("nan"),
+            "pos_fit_pa_deg": float("nan"),
+            "pos_fit_amp": float("nan"),
+            "pos_fit_bg": float("nan"),
+            "pos_fit_ok": False,
+            "pos_fit_status": "no_cutout" if cut is None else "no_wcs",
+        }
+    ny, nx = cut.shape[:2]
+    kw = dict(fit_kwargs or {})
+    res = fit_position_2d_gaussian(
+        cut,
+        w_cut,
+        x0=float(nx // 2),
+        y0=float(ny // 2),
+        ra_det_deg=rec.ra_deg if np.isfinite(rec.ra_deg) else None,
+        dec_det_deg=rec.dec_deg if np.isfinite(rec.dec_deg) else None,
+        allow_negative=allow_negative,
+        **kw,
+    )
+    return res.to_metadata_dict()
+
+
+def refine_candidate_h5_positions(
+    h5_path: Union[str, os.PathLike],
+    *,
+    indices: Optional[Sequence[int]] = None,
+    refit: bool = False,
+    allow_negative: bool = False,
+    fit_kwargs: Optional[Mapping[str, Any]] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """Ensure 2D Gaussian sub-pixel position refinement is populated in a candidate HDF5 container.
+
+    Fits each requested candidate's stored exemplar cutout using its exact cutout WCS
+    (skipping records that already have ``pos_fit_status`` populated unless ``refit=True``),
+    atomically persists any newly computed results into ``/metadata``, and returns a
+    mapping ``h5_index -> pos_fit_metadata_dict`` for all inspected indices.
+    """
+    from fastducc.candidate_tools.position_fit import extract_pos_fit_dict, has_populated_position_fit
+
+    dest = Path(h5_path)
+    if not dest.is_file():
+        raise FileNotFoundError(f"Candidate HDF5 container not found: {dest}")
+
+    all_fits: Dict[int, Dict[str, Any]] = {}
+    updates: Dict[int, Dict[str, Any]] = {}
+
+    with open_candidates(dest) as store:
+        target_idxs = (
+            [int(i) for i in indices]
+            if indices is not None
+            else list(range(store.n_candidates))
+        )
+        for idx in target_idxs:
+            if idx < 0 or idx >= store.n_candidates:
+                continue
+            rec = store[idx]
+            if (not refit) and has_populated_position_fit(rec.meta):
+                all_fits[idx] = extract_pos_fit_dict(rec.meta)
+                continue
+            pol_lbl = str(rec.meta.get("pol", "") or "").strip().upper()
+            eff_neg = bool(allow_negative or (pol_lbl == "V" and rec.method == "boxcar"))
+            fit_meta = _fit_record_position(
+                rec,
+                allow_negative=eff_neg,
+                fit_kwargs=fit_kwargs,
+            )
+            all_fits[idx] = fit_meta
+            updates[idx] = fit_meta
+            if not fit_meta["pos_fit_ok"]:
+                logger.warning(
+                    "Position fit failed for %s [%s idx=%d] (status=%s); will fall back to detection position.",
+                    rec.srcname or f"cand_{idx}",
+                    dest.name,
+                    idx,
+                    fit_meta["pos_fit_status"],
+                )
+
+    if updates:
+        update_candidate_h5_metadata(dest, updates)
+
+    return all_fits
+
+
 def attach_pdmp_to_candidate_h5(
     h5_path: Union[str, os.PathLike],
     pdmp_by_index: Mapping[int, Mapping[str, Any]],
@@ -2628,7 +2967,81 @@ def consolidate_candidate_h5(
 
                 c_meta, c_arr = _record_to_writer_payload(rec, extra_meta=provenance)
 
-                # When re-consolidating into an existing container, preserve prior /dynspecs/ and /pdmp/
+                # Ensure 2D Gaussian sub-pixel position refinement is populated for the exemplar cutout
+                from fastducc.candidate_tools.position_fit import (
+                    dynspec_position_matches,
+                    has_populated_position_fit,
+                    resolve_extraction_position,
+                )
+
+                cut_for_fit = c_arr.get("cut_on")
+                size_changed = (
+                    cut_for_fit is not None
+                    and np.asarray(cut_for_fit).ndim == 2
+                    and (
+                        np.asarray(cut_for_fit).shape[0] != resolved_cut
+                        or np.asarray(cut_for_fit).shape[1] != resolved_cut
+                    )
+                )
+                if (not has_populated_position_fit(c_meta)) or size_changed:
+                    fit_cut = (
+                        _crop_or_pad_2d(cut_for_fit, resolved_cut)
+                        if (cut_for_fit is not None and np.asarray(cut_for_fit).size > 0)
+                        else None
+                    )
+                    fit_wcs = (
+                        _build_cutout_wcs(rec.wcs_full, x0=rec.x, y0=rec.y, cutout_size=resolved_cut)
+                        if (rec.wcs_full is not None and rec.x >= 0 and rec.y >= 0)
+                        else rec.cutout_wcs
+                    )
+                    pol_lbl = str(c_meta.get("pol", "") or "").strip().upper()
+                    fit_meta = _fit_record_position(
+                        rec,
+                        cutout_override=fit_cut,
+                        cutout_wcs_override=fit_wcs,
+                        allow_negative=(pol_lbl == "V" and resolved_method == "boxcar"),
+                    )
+                    c_meta.update(fit_meta)
+                    if not fit_meta["pos_fit_ok"]:
+                        logger.warning(
+                            "Exemplar position fit failed for %s [%s] (status=%s); will fall back to detection position.",
+                            c_meta.get("srcname", f"ex_{ex_idx}"),
+                            resolved_method,
+                            fit_meta["pos_fit_status"],
+                        )
+
+                target_ds_ra, target_ds_dec, target_ds_src = resolve_extraction_position(
+                    c_meta,
+                    label=str(c_meta.get("srcname", f"ex_{ex_idx}")),
+                    logger_obj=logger,
+                )
+
+                # Validate any existing dynspec from source record against the target extraction position
+                if "dynspec" in c_arr:
+                    src_ds = c_arr["dynspec"]
+                    src_ds_ra = getattr(src_ds, "ds_ra_deg", float("nan")) if isinstance(src_ds, DynamicSpectrum) else src_ds.get("ds_ra_deg", float("nan"))
+                    src_ds_dec = getattr(src_ds, "ds_dec_deg", float("nan")) if isinstance(src_ds, DynamicSpectrum) else src_ds.get("ds_dec_deg", float("nan"))
+                    src_ds_pos_src = getattr(src_ds, "ds_pos_source", "") if isinstance(src_ds, DynamicSpectrum) else src_ds.get("ds_pos_source", "")
+                    if not dynspec_position_matches(
+                        src_ds_ra,
+                        src_ds_dec,
+                        src_ds_pos_src,
+                        target_ds_ra,
+                        target_ds_dec,
+                        target_ds_src,
+                    ):
+                        logger.info(
+                            "Invalidating cached dynspec for %s during consolidation (cached source='%s', expected='%s').",
+                            c_meta.get("srcname", f"ex_{ex_idx}"),
+                            src_ds_pos_src or "unset",
+                            target_ds_src,
+                        )
+                        c_arr.pop("dynspec", None)
+                        c_meta.pop("ds_ra_deg", None)
+                        c_meta.pop("ds_dec_deg", None)
+                        c_meta.pop("ds_pos_source", None)
+
+                # When re-consolidating into an existing container, preserve prior /dynspecs/ (if position matches) and /pdmp/
                 prev_idx: Optional[int] = None
                 if existing_dest_store is not None and existing_dest_store.n_candidates > 0:
                     if existing_dest_store is found_store:
@@ -2646,8 +3059,18 @@ def consolidate_candidate_h5(
                         )
                     if prev_idx is not None and "dynspec" not in c_arr:
                         prev_ds = existing_dest_store._read_dynspec(prev_idx)
-                        if prev_ds is not None:
+                        if prev_ds is not None and dynspec_position_matches(
+                            prev_ds.ds_ra_deg,
+                            prev_ds.ds_dec_deg,
+                            prev_ds.ds_pos_source,
+                            target_ds_ra,
+                            target_ds_dec,
+                            target_ds_src,
+                        ):
                             c_arr["dynspec"] = prev_ds
+                            c_meta["ds_ra_deg"] = prev_ds.ds_ra_deg
+                            c_meta["ds_dec_deg"] = prev_ds.ds_dec_deg
+                            c_meta["ds_pos_source"] = prev_ds.ds_pos_source
 
                 new_idx = writer.append_batch([c_meta], [c_arr])[0]
 
@@ -2747,6 +3170,15 @@ def attach_dynspecs_to_candidate_h5(
                         data=np.asarray(ds_dict["time_raw"], dtype=np.float64),
                         dtype=np.float64,
                     )
+                ds_ra = _safe_float(ds_dict.get("ds_ra_deg", ds_dict.get("ra_deg")), float("nan"))
+                ds_dec = _safe_float(ds_dict.get("ds_dec_deg", ds_dict.get("dec_deg")), float("nan"))
+                ds_src = _decode_fixed_str(ds_dict.get("ds_pos_source", ""))
+                if np.isfinite(ds_ra):
+                    grp.attrs["ds_ra_deg"] = float(ds_ra)
+                if np.isfinite(ds_dec):
+                    grp.attrs["ds_dec_deg"] = float(ds_dec)
+                if ds_src:
+                    grp.attrs["ds_pos_source"] = ds_src
                 n_written += 1
 
             f.flush()
@@ -2823,6 +3255,10 @@ def enrich_consolidated_h5_with_dynspecs(
     Groups exemplars by beam and streams each beam's Measurement Set once via
     :func:`fastducc.dynspec.extract_phased_dynamic_spectra_from_ms`.
     """
+    from fastducc.candidate_tools.position_fit import (
+        dynspec_position_matches,
+        resolve_extraction_position,
+    )
     from fastducc.dynspec import (
         DEFAULT_MIN_UV_DISTANCE_M,
         extract_phased_dynamic_spectra_from_ms,
@@ -2832,35 +3268,65 @@ def enrich_consolidated_h5_with_dynspecs(
     if not dest.is_file():
         raise FileNotFoundError(f"Consolidated HDF5 container not found: {dest}")
 
+    # Ensure 2D Gaussian sub-pixel position refinement is populated before extracting dynamic spectra
+    refine_candidate_h5_positions(dest)
+
     min_uv = DEFAULT_MIN_UV_DISTANCE_M if min_uv_distance_m is None else float(min_uv_distance_m)
     by_beam: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     n_skipped_existing = 0
+    n_invalidated = 0
     n_missing_coords = 0
 
     with open_candidates(dest) as store:
         has_ds_group = "dynspecs" in store._h5
         existing_keys = set(store._h5["dynspecs"].keys()) if has_ds_group else set()
         for idx in range(store.n_candidates):
-            if not overwrite_existing and str(idx) in existing_keys:
-                n_skipped_existing += 1
-                continue
             rec = store[idx]
-            ra_deg = float(rec.ra_deg)
-            dec_deg = float(rec.dec_deg)
-            if not (np.isfinite(ra_deg) and np.isfinite(dec_deg)):
+            target_ra, target_dec, target_src = resolve_extraction_position(
+                rec.meta,
+                label=rec.srcname or f"cand_{idx}",
+                logger_obj=logger,
+            )
+            if not (np.isfinite(target_ra) and np.isfinite(target_dec)):
                 n_missing_coords += 1
                 continue
+
+            if (not overwrite_existing) and (str(idx) in existing_keys):
+                cached_ds = rec.dynspec
+                if cached_ds is not None and dynspec_position_matches(
+                    cached_ds.ds_ra_deg,
+                    cached_ds.ds_dec_deg,
+                    cached_ds.ds_pos_source,
+                    target_ra,
+                    target_dec,
+                    target_src,
+                ):
+                    n_skipped_existing += 1
+                    continue
+                n_invalidated += 1
+                logger.info(
+                    "Invalidating cached dynspec for %s [idx=%d] (cached source='%s' vs target='%s'); re-extracting at refined position.",
+                    rec.srcname or f"cand_{idx}",
+                    idx,
+                    getattr(cached_ds, "ds_pos_source", "") or "unset",
+                    target_src,
+                )
+
             beam_key = normalise_beam(rec.beam)
             by_beam[beam_key].append(
                 {
                     "id": str(idx),
-                    "ra_deg": ra_deg,
-                    "dec_deg": dec_deg,
+                    "ra_deg": target_ra,
+                    "dec_deg": target_dec,
+                    "ds_ra_deg": target_ra,
+                    "ds_dec_deg": target_dec,
+                    "ds_pos_source": target_src,
                     "h5_index": idx,
                 }
             )
 
     dynspecs_by_index: Dict[int, Dict[str, Any]] = {}
+    meta_updates: Dict[int, Dict[str, Any]] = {}
     n_missing_ms = 0
     n_failed = 0
 
@@ -2893,8 +3359,18 @@ def enrich_consolidated_h5_with_dynspecs(
             )
             for t in targets:
                 tid = t["id"]
+                h5_i = int(t["h5_index"])
                 if tid in specs:
-                    dynspecs_by_index[int(t["h5_index"])] = specs[tid]
+                    sp = dict(specs[tid])
+                    sp["ds_ra_deg"] = float(t["ds_ra_deg"])
+                    sp["ds_dec_deg"] = float(t["ds_dec_deg"])
+                    sp["ds_pos_source"] = str(t["ds_pos_source"])
+                    dynspecs_by_index[h5_i] = sp
+                    meta_updates[h5_i] = {
+                        "ds_ra_deg": float(t["ds_ra_deg"]),
+                        "ds_dec_deg": float(t["ds_dec_deg"]),
+                        "ds_pos_source": str(t["ds_pos_source"]),
+                    }
                 else:
                     n_failed += 1
         except Exception as exc:
@@ -2912,12 +3388,15 @@ def enrich_consolidated_h5_with_dynspecs(
             dest,
             dynspecs_by_index,
             compression=compression,
-            overwrite_existing=overwrite_existing,
+            overwrite_existing=True,
         )
+    if meta_updates:
+        update_candidate_h5_metadata(dest, meta_updates)
 
     return {
         "n_embedded": len(dynspecs_by_index),
         "n_skipped_existing": n_skipped_existing,
+        "n_invalidated": n_invalidated,
         "n_missing_ms": n_missing_ms,
         "n_missing_coords": n_missing_coords,
         "n_failed": n_failed,
@@ -3114,6 +3593,8 @@ __all__ = [
     "open_candidates",
     "is_valid_candidates_h5",
     "attach_pdmp_to_candidate_h5",
+    "update_candidate_h5_metadata",
+    "refine_candidate_h5_positions",
     "merge_candidate_h5",
     "consolidate_candidate_h5",
     "attach_dynspecs_to_candidate_h5",

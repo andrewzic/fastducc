@@ -38,6 +38,10 @@ from fastducc.filters import is_zero_flux_candidate
 from fastducc import kernels
 from fastducc.candidate_tools.utils import parse_candidate_filename, reticle
 from fastducc.candidate_tools.snippets import compute_candidate_local_rms
+from fastducc.candidate_tools.position_fit import (
+    format_position_summary_lines,
+    overlay_position_markers,
+)
 
 _CONTINUUM_IMAGE_CACHE: Dict[str, tuple[np.ndarray, WCS, str]] = {}
 
@@ -809,12 +813,14 @@ def save_candidate_summary(
         ax_cont.set_xlabel("RA (J2000)")
         ax_cont.set_ylabel("Dec (J2000)")
         ax_cont.set_aspect('equal', adjustable='box')
-        ax_cont.plot([np.degrees(ra_c)], [np.degrees(dec_c)],
-                     marker=reticle(which='rt'), ms=39, mec="black", mew=3.0, mfc="none",
-                     transform=ax_cont.get_transform('world'))
-        ax_cont.plot([np.degrees(ra_c)], [np.degrees(dec_c)],
-                     marker=reticle(which='rt'), ms=36, mec="white", mew=1.5, mfc="none",
-                     transform=ax_cont.get_transform('world'))
+        overlay_position_markers(
+            ax_cont,
+            cutout_wcs=cont_wcs,
+            ra_det_deg=float(np.degrees(ra_c)),
+            dec_det_deg=float(np.degrees(dec_c)),
+            pos_fit=candidate,
+            show_legend=False,
+        )
         cb3 = fig.colorbar(
             im_cont, ax=ax_cont,
             orientation="horizontal", fraction=0.046, pad=0.10
@@ -865,8 +871,15 @@ def save_candidate_summary(
     ax_cut.set_xlabel("RA (J2000)")
     ax_cut.set_ylabel("Dec (J2000)")
     ax_cut.set_aspect('equal', adjustable='box')
-    ax_cut.plot([half_sp], [half_sp], marker=reticle(which='rt'), ms=39, mec="black", mew=3.0, mfc="none")
-    ax_cut.plot([half_sp], [half_sp], marker=reticle(which='rt'), ms=36, mec="white", mew=1.5, mfc="none")
+    overlay_position_markers(
+        ax_cut,
+        cutout_wcs=wcs_cut,
+        det_x=float(half_sp),
+        det_y=float(half_sp),
+        ra_det_deg=float(np.degrees(ra_c)),
+        dec_det_deg=float(np.degrees(dec_c)),
+        pos_fit=candidate,
+    )
 
     cb2 = fig.colorbar(
         im_cut, ax=ax_cut,
@@ -977,6 +990,15 @@ def save_candidate_summary(
     else:
         morph_str = "\nMorphology: NOT_EVALUATED"
 
+    pos_summary_block = "\n".join(
+        format_position_summary_lines(
+            candidate,
+            ra_det_deg=float(np.degrees(ra_c)),
+            dec_det_deg=float(np.degrees(dec_c)),
+            ra_det_str=ra_hms,
+            dec_det_str=dec_dms,
+        )
+    )
     txt = (
         f"Name: {srcname}\n"
         f"Field: {field}\n"
@@ -986,7 +1008,7 @@ def save_candidate_summary(
         f"Beam: {beam}\n"        
         f"Scan: {scan}\n"
         f"Origin MS: {candidate.get('origin_ms') or candidate.get('msname') or '—'}\n"
-        f"Coord (J2000): {ra_hms} {dec_dms}\n"
+        f"{pos_summary_block}\n"
         f"Coord (x,y): ({x:d}, {y:d})\n"
         f"iMJD: {imjd}\n"
         f"Obs time (start): {mjd[0]:.7f} MJD\n"
@@ -1618,12 +1640,14 @@ def save_periodicity_candidate_summary(
             ax_cont.set_xlabel("RA (J2000)")
             ax_cont.set_ylabel("Dec (J2000)")
             ax_cont.set_aspect("equal", adjustable="box")
-            ax_cont.plot([np.degrees(ra_c)], [np.degrees(dec_c)],
-                         marker=reticle(which="rt"), ms=39, mec="black", mew=3.0, mfc="none",
-                         transform=ax_cont.get_transform("world"))
-            ax_cont.plot([np.degrees(ra_c)], [np.degrees(dec_c)],
-                         marker=reticle(which="rt"), ms=36, mec="white", mew=1.5, mfc="none",
-                         transform=ax_cont.get_transform("world"))
+            overlay_position_markers(
+                ax_cont,
+                cutout_wcs=cont_wcs,
+                ra_det_deg=float(np.degrees(ra_c)),
+                dec_det_deg=float(np.degrees(dec_c)),
+                pos_fit=candidate,
+                show_legend=False,
+            )
             cb0 = fig.colorbar(im_cont, ax=ax_cont, orientation="horizontal", fraction=0.046, pad=0.10)
             cb0.set_label("Flux density (mJy/beam)")
             ax_cont.set_title("Continuum")
@@ -1692,8 +1716,15 @@ def save_periodicity_candidate_summary(
             ax_cut.set_aspect("equal", adjustable="box")
             c_x = cutout_det.shape[1] // 2
             c_y = cutout_det.shape[0] // 2
-            ax_cut.plot([c_x], [c_y], marker=reticle(which="rt"), ms=39, mec="black", mew=3.0, mfc="none")
-            ax_cut.plot([c_x], [c_y], marker=reticle(which="rt"), ms=36, mec="white", mew=1.5, mfc="none")
+            overlay_position_markers(
+                ax_cut,
+                cutout_wcs=wcs_cut,
+                det_x=float(c_x),
+                det_y=float(c_y),
+                ra_det_deg=float(np.degrees(ra_c)),
+                dec_det_deg=float(np.degrees(dec_c)),
+                pos_fit=candidate,
+            )
             cb2 = fig.colorbar(im_cut, ax=ax_cut, orientation="horizontal", fraction=0.046, pad=0.10)
             cb2.set_label("Folded Dirty Intensity" if not is_nufft_mode else "NUFFT Spectral Power")
             cut_title = f"On-Resonance Cutout (f={f_hz:.6f} Hz, S/N={snr_val:.2f})" if is_nufft_mode else f"On-Pulse Cutout (S/N={snr_val:.2f})"
@@ -1846,6 +1877,15 @@ def save_periodicity_candidate_summary(
         iso_cand = candidate.get("spec_isolation_ratio")
         iso_str = f"\nIso Ratio: {float(iso_cand):.2f}" if (iso_cand is not None and np.isfinite(float(iso_cand))) else ""
 
+        pos_summary_p = "\n".join(
+            format_position_summary_lines(
+                candidate,
+                ra_det_deg=float(np.degrees(ra_c)),
+                dec_det_deg=float(np.degrees(dec_c)),
+                ra_det_str=ra_hms,
+                dec_det_str=dec_dms,
+            )
+        )
         txt = (
             f"Name: {srcname}\n"
             f"Field: {field}\n"
@@ -1859,7 +1899,7 @@ def save_periodicity_candidate_summary(
             f"Beam: {beam}\n"
             f"Scan: {scan}\n"
             f"Origin MS: {candidate.get('origin_ms') or candidate.get('msname') or '—'}\n"
-            f"Coord (J2000): {ra_hms} {dec_dms}\n"
+            f"{pos_summary_p}\n"
             f"Coord (x,y): ({x:d}, {y:d})\n"
             f"Method: {method}\n"
             f"PSRCAT: {psrcat_str}\n"
@@ -2430,10 +2470,18 @@ def update_candidate_summary_with_dynspec(
                 ax_cont.set_aspect("equal", adjustable="box")
                 ax_cont.set_title("Continuum")
 
-                # Reticle on continuum
+                # Reticle & refined position on continuum
                 c_rx, c_ry = c2d.wcs.world_to_pixel(cand_pos)
-                ax_cont.plot([c_rx], [c_ry], marker=reticle(which="rt"), ms=39, mec="black", mew=3.0, mfc="none")
-                ax_cont.plot([c_rx], [c_ry], marker=reticle(which="rt"), ms=36, mec="white", mew=1.5, mfc="none")
+                overlay_position_markers(
+                    ax_cont,
+                    cutout_wcs=c2d.wcs,
+                    det_x=float(c_rx),
+                    det_y=float(c_ry),
+                    ra_det_deg=float(cand_pos.ra.deg),
+                    dec_det_deg=float(cand_pos.dec.deg),
+                    pos_fit=cand_info,
+                    show_legend=False,
+                )
 
                 cb_c = fig.colorbar(im_cont, ax=ax_cont, orientation="horizontal", fraction=0.046, pad=0.10)
                 cb_c.set_label("Flux density (Jy/beam)")
@@ -2508,13 +2556,20 @@ def update_candidate_summary_with_dynspec(
             ax_cut.set_aspect("equal", adjustable="box")
             ax_cut.set_title("Candidate Cutout")
 
-            # Reticle on cutout
+            # Reticle & refined position overlay on cutout
             if cand_pos is not None:
                 cut_rx, cut_ry = cut_wcs.world_to_pixel(cand_pos)
             else:
                 cut_rx, cut_ry = cut_data.shape[1] // 2, cut_data.shape[0] // 2
-            ax_cut.plot([cut_rx], [cut_ry], marker=reticle(which="rt"), ms=39, mec="black", mew=3.0, mfc="none")
-            ax_cut.plot([cut_rx], [cut_ry], marker=reticle(which="rt"), ms=36, mec="white", mew=1.5, mfc="none")
+            overlay_position_markers(
+                ax_cut,
+                cutout_wcs=cut_wcs,
+                det_x=float(cut_rx),
+                det_y=float(cut_ry),
+                ra_det_deg=float(cand_pos.ra.deg) if cand_pos is not None else cand_info.get("ra_deg"),
+                dec_det_deg=float(cand_pos.dec.deg) if cand_pos is not None else cand_info.get("dec_deg"),
+                pos_fit=cand_info,
+            )
 
             cb_cut = fig.colorbar(im_cut, ax=ax_cut, orientation="horizontal", fraction=0.046, pad=0.10)
             cb_cut.set_label("Flux density (Jy/beam)")
@@ -2540,6 +2595,15 @@ def update_candidate_summary_with_dynspec(
     )
     uv_m = ds_prep.get("min_uv_distance_m")
     uv_tag = f" | UV >= {float(uv_m):.0f} m" if (uv_m is not None and np.isfinite(float(uv_m)) and float(uv_m) > 0) else ""
+    pos_summary_ds = "\n".join(
+        format_position_summary_lines(
+            cand_info,
+            ra_det_deg=float(cand_pos.ra.deg) if cand_pos is not None else cand_info.get("ra_deg"),
+            dec_det_deg=float(cand_pos.dec.deg) if cand_pos is not None else cand_info.get("dec_deg"),
+            ra_det_str=ra_str if ra_str != "—" else None,
+            dec_det_str=dec_str if dec_str != "—" else None,
+        )
+    )
     raw_txt = (
         f"Name: {srcname}\n"
         f"Field: {field or '—'}\n"
@@ -2549,7 +2613,7 @@ def update_candidate_summary_with_dynspec(
         f"Beam: {beam or '—'}\n"
         f"Scan: {scan or '—'}\n"
         f"Origin MS: {cand_info.get('origin_ms') or cand_info.get('msname') or '—'}\n"
-        f"Coord (J2000): {ra_str} {dec_str}\n"
+        f"{pos_summary_ds}\n"
         f"iMJD: {imjd}\n"
         f"Det. time: {det_time_str}\n"
         f"Method: {method}\n"
@@ -2761,8 +2825,14 @@ def render_candidate_summary_from_record(
         ax_cont.set_xlabel("RA (J2000)")
         ax_cont.set_ylabel("Dec (J2000)")
         ax_cont.set_aspect("equal", adjustable="box")
-        ax_cont.plot([ra_deg], [dec_deg], marker=reticle(which="rt"), ms=39, mec="black", mew=3.0, mfc="none", transform=ax_cont.get_transform("world"))
-        ax_cont.plot([ra_deg], [dec_deg], marker=reticle(which="rt"), ms=36, mec="white", mew=1.5, mfc="none", transform=ax_cont.get_transform("world"))
+        overlay_position_markers(
+            ax_cont,
+            cutout_wcs=cont_wcs,
+            ra_det_deg=ra_deg,
+            dec_det_deg=dec_deg,
+            pos_fit=record.meta,
+            show_legend=False,
+        )
         fig.colorbar(im_cont, ax=ax_cont, orientation="horizontal", fraction=0.046, pad=0.10, label="Flux density (mJy/beam)")
         ax_cont.set_title("Continuum")
     else:
@@ -2809,8 +2879,15 @@ def render_candidate_summary_from_record(
             ax_cut.set_ylabel("Dec (J2000)")
         ax_cut.set_aspect("equal", adjustable="box")
         cx, cy = cut_data.shape[1] // 2, cut_data.shape[0] // 2
-        ax_cut.plot([cx], [cy], marker=reticle(which="rt"), ms=39, mec="black", mew=3.0, mfc="none")
-        ax_cut.plot([cx], [cy], marker=reticle(which="rt"), ms=36, mec="white", mew=1.5, mfc="none")
+        overlay_position_markers(
+            ax_cut,
+            cutout_wcs=cut_wcs,
+            det_x=float(cx),
+            det_y=float(cy),
+            ra_det_deg=ra_deg,
+            dec_det_deg=dec_deg,
+            pos_fit=record.meta,
+        )
         fig.colorbar(im_cut, ax=ax_cut, orientation="horizontal", fraction=0.046, pad=0.10, label="Flux density")
         ax_cut.set_title(f"Cutout ({method}, S/N={record.snr:.2f})")
     else:
@@ -2914,6 +2991,15 @@ def render_candidate_summary_from_record(
         )
 
     origin_ms = merged_meta.get("origin_ms") or record.origin_ms or "—"
+    pos_summary_rec = "\n".join(
+        format_position_summary_lines(
+            merged_meta,
+            ra_det_deg=ra_deg,
+            dec_det_deg=dec_deg,
+            ra_det_str=ra_hms or None,
+            dec_det_str=dec_dms or None,
+        )
+    )
     txt = (
         f"Name: {record.srcname or '—'}\n"
         f"Field: {record.field or '—'}\n"
@@ -2923,7 +3009,7 @@ def render_candidate_summary_from_record(
         f"Beam: {record.beam or '—'}\n"
         f"Scan: {record.scan_id or '—'}\n"
         f"Origin MS: {origin_ms}\n"
-        f"Coord (J2000): {ra_hms} {dec_dms}\n"
+        f"{pos_summary_rec}\n"
         f"Coord (x,y): ({record.x}, {record.y})\n"
         f"Det. time: {det_time_str}\n"
         f"Method: {method}\n"

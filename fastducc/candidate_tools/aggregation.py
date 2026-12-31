@@ -41,6 +41,13 @@ from fastducc.candidate_tools.clustering import _cluster_indices_by_sky
 from fastducc.candidate_tools.catalogues import annotate_observation_with_catalogues, annotate_observation_with_catalogs
 from fastducc.candidate_tools.regions import write_obs_region_files
 from fastducc.candidate_tools.organization import organize_candidate_outputs
+from fastducc.candidate_tools.position_fit import (
+    ALL_POS_REFINE_FIELDS,
+    extract_pos_fit_dict,
+    fit_position_2d_gaussian,
+    format_position_summary_lines,
+    overlay_position_markers,
+)
 
 
 def _read_candidate_table(path: str) -> Table:
@@ -330,7 +337,24 @@ def generate_obs_variance_candidate_products(
             ax_cut.set_ylabel("Dec (J2000)")
             ax_cut.set_aspect('equal', adjustable='box')
             cx, cy = spatial_size // 2, spatial_size // 2
-            ax_cut.plot([cx], [cy], marker=reticle(which='rt'), ms=36, mec="red", mew=1.5, mfc="none")
+            var_fit = fit_position_2d_gaussian(
+                cutout_obj.data,
+                cutout_obj.wcs,
+                x0=float(cx),
+                y0=float(cy),
+                ra_det_deg=ra_deg,
+                dec_det_deg=dec_deg,
+                allow_negative=False,
+            )
+            overlay_position_markers(
+                ax_cut,
+                cutout_wcs=cutout_obj.wcs,
+                det_x=float(cx),
+                det_y=float(cy),
+                ra_det_deg=ra_deg,
+                dec_det_deg=dec_deg,
+                pos_fit=var_fit,
+            )
             fig.colorbar(im_cut, ax=ax_cut, orientation="horizontal", fraction=0.046, pad=0.10, label="Std (Jy/beam)")
 
             ax_lc = fig.add_subplot(gs[1, 0:2])
@@ -377,6 +401,15 @@ def generate_obs_variance_candidate_products(
             ax_lc.grid(True, alpha=0.3)
             ax_lc.legend(loc="upper right")
 
+            pos_lines = "\n".join(
+                format_position_summary_lines(
+                    var_fit,
+                    ra_det_deg=ra_deg,
+                    dec_det_deg=dec_deg,
+                    ra_det_str=ra_hms,
+                    dec_det_str=dec_dms,
+                )
+            )
             ax_txt = fig.add_subplot(gs[1, 2])
             ax_txt.axis("off")
             txt = (
@@ -386,7 +419,7 @@ def generate_obs_variance_candidate_products(
                 f"DM: {dm_str}\n"
                 f"SBID: {sbid_str or '—'}\n"
                 f"Beam: {beam_str or '—'}\n"
-                f"Coord (J2000): {ra_hms} {dec_dms}\n"
+                f"{pos_lines}\n"
                 f"Coord (x,y): ({x}, {y})\n"
                 f"Method: variance (obs-level)\n"
                 f"Detection: Full Obs Std Map\n"
@@ -570,6 +603,7 @@ def aggregate_beam_candidate_tables(
                 'snr_all': f"{float(det['snr']):.2f}",
                 'dm_all': f"{det_dm:.2f}",
             }
+            ev.update(extract_pos_fit_dict(det))
             if kind == 'boxcar':
                 ev['width_samples'] = w_str
                 ev['max_snr_width'] = int(w) if w is not None else -1
@@ -611,6 +645,7 @@ def aggregate_beam_candidate_tables(
                 'snr_all': ','.join([f"{float(r.get('snr', 0.0)):.2f}" for r in sub_sorted]),
                 'dm_all': ','.join([f"{float(r.get('dm', 0.0) if r.get('dm') is not None and not np.isnan(float(r.get('dm', 0.0))) else 0.0):.2f}" for r in sub_sorted]),
             }
+            ev.update(extract_pos_fit_dict(best))
             if kind == 'boxcar':
                 widths_unique = sorted({int(r.get('width_samples', -1)) for r in sub_sorted
                                  if r.get('width_samples', None) is not None and int(r.get('width_samples', -1)) >= 0})
@@ -657,6 +692,7 @@ def aggregate_beam_candidate_tables(
             "max_snr_event_beams": best.get("beam_ids", ""),
             "max_snr_beam": str(best.get("max_snr_beam", "")),            
         }
+        row.update(extract_pos_fit_dict(best))
         dms_union = set()
         for r in sub:
             dms_union |= set(_split_list_str(r.get("dm_all", "") or str(r.get("dm", ""))))
@@ -701,6 +737,7 @@ def aggregate_beam_candidate_tables(
         colnames.append('width_samples')
         colnames.append('width_all')
     colnames += ['beam_ids', 'beam_all', 'snr_all', 'dm_all', 'scan_ids', 'n_beams', 'n_detections']
+    colnames += list(ALL_POS_REFINE_FIELDS)
     event_tab = Table(rows=[[ev.get(c) for c in colnames] for ev in thinned_events], names=colnames)
     if out_csv:
         event_tab.write(out_csv, format='csv', overwrite=True)
@@ -718,6 +755,7 @@ def aggregate_beam_candidate_tables(
         super_cols += ["width_samples_all", "max_snr_width", "max_snr_beam"]
     else:
         super_cols += ["max_snr_beam"]
+    super_cols += list(ALL_POS_REFINE_FIELDS)
 
     super_tab = Table(rows=[[r.get(c) for c in super_cols] for r in super_rows], names=super_cols)
 
@@ -850,8 +888,16 @@ def aggregate_observation_from_super_summaries(
         "beams_all","width_samples_all",
         "max_snr_event_beams","max_snr_event_widths",
         "max_snr_beam",
+        "pos_fit_status","ds_pos_source",
     }
-    optional_numbers = {"max_snr_width", "max_snr_time_center", "dm"}
+    optional_numbers = {
+        "max_snr_width", "max_snr_time_center", "dm",
+        "ra_fit_deg", "dec_fit_deg", "ra_fit_err_arcsec", "dec_fit_err_arcsec",
+        "pos_fit_offset_arcsec", "pos_fit_x_pix", "pos_fit_y_pix",
+        "pos_fit_fwhm_maj_arcsec", "pos_fit_fwhm_min_arcsec", "pos_fit_pa_deg",
+        "pos_fit_amp", "pos_fit_bg", "pos_fit_ok",
+        "ds_ra_deg", "ds_dec_deg",
+    }
 
     for p in files:
         meta = parse_candidate_filename(p, require='super')
@@ -978,6 +1024,7 @@ def aggregate_observation_from_super_summaries(
             "max_snr_scan_id": best_scan,
             "origin_ms": str(best.get("origin_ms", "") or best.get("msname", "") or ""),
         }
+        row_out.update(extract_pos_fit_dict(best))
 
         if kind == "boxcar":
             widths_union = set()
@@ -1013,6 +1060,7 @@ def aggregate_observation_from_super_summaries(
     ]
     if kind == "boxcar":
         cols += ["max_snr_width","width_samples_all"]
+    cols += list(ALL_POS_REFINE_FIELDS)
     out_tab = _unmask_table(Table(rows=[[r.get(c) for c in cols] for r in obs_rows], names=cols))
 
     try:
@@ -1038,6 +1086,7 @@ def aggregate_observation_from_super_summaries(
             consolidate_candidate_h5,
             discover_trial_h5_files,
             enrich_consolidated_h5_with_dynspecs,
+            open_candidates,
         )
 
         if pattern_was_explicit:
@@ -1101,6 +1150,34 @@ def aggregate_observation_from_super_summaries(
                         "[ObsSuper] Dynamic spectrum enrichment failed for %s: %s",
                         cons_h5_path,
                         ds_exc,
+                    )
+                # Synchronise fitted positions and dynspec coordinate provenance from consolidated HDF5 onto out_tab
+                try:
+                    with open_candidates(cons_h5_path) as cons_store:
+                        pos_cols: Dict[str, List[Any]] = {
+                            f: list(out_tab[f]) if f in out_tab.colnames else [None] * len(out_tab)
+                            for f in ALL_POS_REFINE_FIELDS
+                        }
+                        for ex_i, new_i in matched_pairs:
+                            rec = cons_store[int(new_i)]
+                            pf_rec = extract_pos_fit_dict(rec.meta)
+                            for f in ALL_POS_REFINE_FIELDS:
+                                pos_cols[f][ex_i] = pf_rec[f]
+                        for f in ALL_POS_REFINE_FIELDS:
+                            if f == "pos_fit_ok":
+                                out_tab[f] = np.array([bool(v) for v in pos_cols[f]], dtype=bool)
+                            elif f in ("pos_fit_status", "ds_pos_source"):
+                                out_tab[f] = np.array([str(v or "") for v in pos_cols[f]], dtype=str)
+                            else:
+                                out_tab[f] = np.array(
+                                    [float(v) if v is not None else np.nan for v in pos_cols[f]],
+                                    dtype=np.float64,
+                                )
+                except Exception as sync_exc:
+                    logger.warning(
+                        "[ObsSuper] Could not synchronise refined positions from %s: %s",
+                        cons_h5_path,
+                        sync_exc,
                     )
     except Exception as e:
         logger.warning(f"[ObsSuper] Consolidated HDF5 build failed: {e}")

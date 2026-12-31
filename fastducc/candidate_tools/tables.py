@@ -9,6 +9,54 @@ import astropy.units as u
 from astropy.table import Table
 
 from fastducc.candidate_tools.utils import _row_value_to_python
+from fastducc.candidate_tools.position_fit import ALL_POS_REFINE_FIELDS
+
+
+_POS_FLOAT_COLS = (
+    "ra_fit_deg",
+    "dec_fit_deg",
+    "ra_fit_err_arcsec",
+    "dec_fit_err_arcsec",
+    "pos_fit_offset_arcsec",
+    "pos_fit_x_pix",
+    "pos_fit_y_pix",
+    "pos_fit_fwhm_maj_arcsec",
+    "pos_fit_fwhm_min_arcsec",
+    "pos_fit_pa_deg",
+    "pos_fit_amp",
+    "pos_fit_bg",
+    "ds_ra_deg",
+    "ds_dec_deg",
+)
+
+
+def _attach_position_fit_columns(table: Table, rows: List[Dict[str, Any]]) -> None:
+    """Attach canonical 2D Gaussian position-refinement and dynspec-provenance columns to *table*."""
+    def _col(k: str, default: Any = np.nan) -> List[Any]:
+        return [c.get(k, default) for c in rows]
+
+    for col_name in _POS_FLOAT_COLS:
+        vals = [
+            float(v) if (v is not None and str(v).strip() not in ("", "None", "--")) else np.nan
+            for v in _col(col_name, np.nan)
+        ]
+        table[col_name] = np.array(vals, dtype=np.float64)
+
+    ok_vals = []
+    for v in _col("pos_fit_ok", False):
+        if isinstance(v, str):
+            ok_vals.append(v.strip().lower() in ("true", "1", "yes", "t"))
+        else:
+            ok_vals.append(bool(v))
+    table["pos_fit_ok"] = np.array(ok_vals, dtype=bool)
+    table["pos_fit_status"] = np.array(
+        [str(v).strip() if v not in (None, np.nan) and str(v).strip().lower() not in ("none", "nan", "--") else "" for v in _col("pos_fit_status", "")],
+        dtype=str,
+    )
+    table["ds_pos_source"] = np.array(
+        [str(v).strip() if v not in (None, np.nan) and str(v).strip().lower() not in ("none", "nan", "--") else "" for v in _col("ds_pos_source", "")],
+        dtype=str,
+    )
 
 
 def candidates_to_astropy_table(annotated: List[Dict[str, Any]]) -> Table:
@@ -30,12 +78,15 @@ def candidates_to_astropy_table(annotated: List[Dict[str, Any]]) -> Table:
             "srcname","x","y","l","m","ra_rad","dec_rad","ra_deg","dec_deg",
             "ra_hms","dec_dms","dm","snr","width_samples",
             "time_start","time_end","time_center","duration",
-            "t0_idx","t1_idx_excl","center_idx","scan_id","phase_center_field","origin_ms"
+            "t0_idx","t1_idx_excl","center_idx","scan_id","phase_center_field","origin_ms",
+            *ALL_POS_REFINE_FIELDS,
         ], dtype=[
             str, int,int,float,float,float,float,float,float,
             "U20","U20",float,float,int,
             float,float,float,float,
-            int,int,int,int,"U64","U128"
+            int,int,int,int,"U64","U128",
+            float,float,float,float,float,float,float,float,float,float,float,float,bool,"U32",
+            float,float,"U24",
         ])
 
     def col(key, default=np.nan):
@@ -98,6 +149,7 @@ def candidates_to_astropy_table(annotated: List[Dict[str, Any]]) -> Table:
     t["scan_id"]     = scan_id
     t["phase_center_field"] = field_name
     t["origin_ms"]   = origin_ms
+    _attach_position_fit_columns(t, annotated)
 
     return t
 
@@ -115,7 +167,8 @@ def candidates_to_astropy_table_periodicity(annotated: List[Dict[str, Any]]) -> 
             "srcname","x","y","l","m",
             "ra_rad","dec_rad","ra_deg","dec_deg","ra_hms","dec_dms",
             "dm","snr","f_hz","period_s","nharm_used","algo","phase_center_field",
-            "spec_isolation_ratio","spec_local_contrast"
+            "spec_isolation_ratio","spec_local_contrast",
+            *ALL_POS_REFINE_FIELDS,
         ])
 
     def col(key, default=np.nan):
@@ -191,6 +244,7 @@ def candidates_to_astropy_table_periodicity(annotated: List[Dict[str, Any]]) -> 
         vals = col(opt, None)
         if any(v is not None for v in vals):
             t[opt] = vals
+    _attach_position_fit_columns(t, annotated)
     return t
 
 

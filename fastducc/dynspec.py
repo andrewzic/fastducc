@@ -1213,6 +1213,22 @@ def write_dynamic_spectrum_hdf5(
         f.attrs["cand_id"] = str(spec_data.get("cand_id", ""))
         f.attrs["ra_deg"] = float(spec_data.get("ra_deg", 0.0))
         f.attrs["dec_deg"] = float(spec_data.get("dec_deg", 0.0))
+        ds_ra_attr = spec_data.get("ds_ra_deg", spec_data.get("ra_deg"))
+        ds_dec_attr = spec_data.get("ds_dec_deg", spec_data.get("dec_deg"))
+        if ds_ra_attr is not None and math.isfinite(float(ds_ra_attr)):
+            f.attrs["ds_ra_deg"] = float(ds_ra_attr)
+        if ds_dec_attr is not None and math.isfinite(float(ds_dec_attr)):
+            f.attrs["ds_dec_deg"] = float(ds_dec_attr)
+        if spec_data.get("ds_pos_source"):
+            f.attrs["ds_pos_source"] = str(spec_data["ds_pos_source"])
+        if spec_data.get("ra_det_deg") is not None and math.isfinite(float(spec_data["ra_det_deg"])):
+            f.attrs["ra_det_deg"] = float(spec_data["ra_det_deg"])
+        if spec_data.get("dec_det_deg") is not None and math.isfinite(float(spec_data["dec_det_deg"])):
+            f.attrs["dec_det_deg"] = float(spec_data["dec_det_deg"])
+        if "pos_fit_ok" in spec_data:
+            f.attrs["pos_fit_ok"] = bool(spec_data["pos_fit_ok"])
+        if spec_data.get("pos_fit_status"):
+            f.attrs["pos_fit_status"] = str(spec_data["pos_fit_status"])
         if "min_uv_distance_m" in spec_data:
             f.attrs["min_uv_distance_m"] = float(spec_data["min_uv_distance_m"])
 
@@ -1432,6 +1448,183 @@ def _extract_sbid_from_path(path: Path) -> str:
     return ""
 
 
+def _existing_ds_file_matches_position(
+    ds_path: Path,
+    target_ra_deg: float,
+    target_dec_deg: float,
+    target_source: str,
+) -> bool:
+    """Return True iff an existing ``.ds`` file was extracted at the required target position."""
+    import h5py
+    from fastducc.candidate_tools.position_fit import dynspec_position_matches
+
+    if not ds_path.is_file() or ds_path.stat().st_size <= 0:
+        return False
+    try:
+        with h5py.File(ds_path, "r") as f:
+            c_ra = f.attrs.get("ds_ra_deg", f.attrs.get("ra_deg", float("nan")))
+            c_dec = f.attrs.get("ds_dec_deg", f.attrs.get("dec_deg", float("nan")))
+            c_src = f.attrs.get("ds_pos_source", "")
+            if isinstance(c_src, (bytes, np.bytes_)):
+                c_src = c_src.decode("utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    return dynspec_position_matches(
+        c_ra,
+        c_dec,
+        c_src,
+        target_ra_deg,
+        target_dec_deg,
+        target_source,
+    )
+
+
+def _ensure_refined_positions_for_targets(
+    rows: List[Dict[str, Any]],
+    *,
+    fallback_h5: Optional[Path] = None,
+) -> None:
+    """Ensure every target row has position-fit metadata and resolved ``ds_ra_deg``/``ds_dec_deg``/``ds_pos_source``.
+
+    When position-fit fields are not already present on a row, attempts to fit the
+    exemplar cutout from ``products_h5`` / ``fallback_h5`` or ``cutout_fits``.
+    Always sets ``ds_ra_deg``, ``ds_dec_deg``, and ``ds_pos_source`` (using the
+    refined position whenever ``pos_fit_ok == True``, and logging a warning on fallback).
+    """
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    from fastducc.candidate_store import open_candidates, update_candidate_h5_metadata
+    from fastducc.candidate_tools.position_fit import (
+        extract_pos_fit_dict,
+        fit_position_2d_gaussian,
+        has_populated_position_fit,
+        resolve_extraction_position,
+    )
+
+    open_stores: Dict[Path, Any] = {}
+    h5_meta_updates: Dict[Path, Dict[int, Dict[str, Any]]] = collections.defaultdict(dict)
+
+    def _get_store(p: Path) -> Any:
+        rp = p.resolve()
+        if rp not in open_stores:
+            open_stores[rp] = open_candidates(rp)
+        return open_stores[rp]
+
+    try:
+        for row in rows:
+            if not has_populated_position_fit(row):
+                fitted_dict: Optional[Dict[str, Any]] = None
+                # 1. Try candidate HDF5 container (row products_h5 or fallback consolidated HDF5)
+                h5_cand_path: Optional[Path] = None
+                raw_h5 = str(row.get("products_h5") or "").strip()
+                if raw_h5 and raw_h5.lower() not in ("none", "nan", "--"):
+                    hp = Path(raw_h5)
+                    if hp.is_file():
+                        h5_cand_path = hp.resolve()
+                if h5_cand_path is None and fallback_h5 is not None and fallback_h5.is_file():
+                    h5_cand_path = fallback_h5.resolve()
+
+                if h5_cand_path is not None:
+                    try:
+                        store = _get_store(h5_cand_path)
+                        req_hi = row.get("h5_index")
+                        hi_int: Optional[int] = None
+                        if req_hi is not None:
+                            try:
+                                _v = int(float(req_hi))
+                                if _v >= 0:
+                                    hi_int = _v
+                            except (TypeError, ValueError):
+                                hi_int = None
+                        idx_found = store.find_candidate_index(
+                            h5_index=hi_int if (raw_h5 and Path(raw_h5).resolve() == h5_cand_path) else None,
+                            srcname=str(row.get("srcname") or "") or None,
+                            beam=str(row.get("beam_name") or "") or None,
+                            dm=float(row["dm"]) if (row.get("dm") is not None and math.isfinite(float(row["dm"]))) else None,
+                            time_center=row.get("max_snr_time_center"),
+                            width_samples=row.get("max_snr_width"),
+                            ra_deg=row.get("ra_deg"),
+                            dec_deg=row.get("dec_deg"),
+                        )
+                        if idx_found is not None:
+                            rec = store[idx_found]
+                            if has_populated_position_fit(rec.meta):
+                                fitted_dict = extract_pos_fit_dict(rec.meta)
+                            elif rec.cutout is not None and rec.cutout_wcs is not None:
+                                ny, nx = rec.cutout.shape[:2]
+                                pol_lbl = str(rec.meta.get("pol", "") or "").strip().upper()
+                                fit_res = fit_position_2d_gaussian(
+                                    rec.cutout,
+                                    rec.cutout_wcs,
+                                    x0=float(nx // 2),
+                                    y0=float(ny // 2),
+                                    ra_det_deg=float(row["ra_deg"]),
+                                    dec_det_deg=float(row["dec_deg"]),
+                                    allow_negative=(pol_lbl == "V" and rec.method == "boxcar"),
+                                )
+                                fitted_dict = fit_res.to_metadata_dict()
+                                h5_meta_updates[h5_cand_path][int(idx_found)] = fitted_dict
+                            row["products_h5"] = str(h5_cand_path)
+                            row["h5_index"] = int(idx_found)
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not refine position from HDF5 %s for %s: %s",
+                            h5_cand_path.name,
+                            row.get("srcname", "<cand>"),
+                            exc,
+                        )
+
+                # 2. Fallback to standalone cutout FITS if provided on the catalogue row
+                if fitted_dict is None:
+                    cut_f = str(row.get("cutout_fits") or "").strip()
+                    if cut_f and cut_f.lower() not in ("none", "nan", "--") and Path(cut_f).is_file():
+                        try:
+                            with fits.open(cut_f, memmap=False) as hdul:
+                                cut_data = np.squeeze(hdul[0].data)
+                                cut_wcs = WCS(hdul[0].header).celestial
+                            fit_res = fit_position_2d_gaussian(
+                                cut_data,
+                                cut_wcs,
+                                ra_det_deg=float(row["ra_deg"]),
+                                dec_det_deg=float(row["dec_deg"]),
+                            )
+                            fitted_dict = fit_res.to_metadata_dict()
+                        except Exception as exc:
+                            logger.warning(
+                                "Could not refine position from FITS cutout %s for %s: %s",
+                                cut_f,
+                                row.get("srcname", "<cand>"),
+                                exc,
+                            )
+
+                if fitted_dict is not None:
+                    row.update(fitted_dict)
+                else:
+                    row.setdefault("pos_fit_ok", False)
+                    row.setdefault("pos_fit_status", "no_cutout")
+
+            ds_ra, ds_dec, ds_src = resolve_extraction_position(
+                row,
+                ra_det_deg=row.get("ra_deg"),
+                dec_det_deg=row.get("dec_deg"),
+                label=str(row.get("srcname") or row.get("id") or "<target>"),
+                logger_obj=logger,
+            )
+            row["ds_ra_deg"] = float(ds_ra)
+            row["ds_dec_deg"] = float(ds_dec)
+            row["ds_pos_source"] = str(ds_src)
+    finally:
+        for st in open_stores.values():
+            st.close()
+
+    for h5_p, upd_map in h5_meta_updates.items():
+        if upd_map:
+            try:
+                update_candidate_h5_metadata(h5_p, upd_map)
+            except Exception as exc:
+                logger.warning("Failed to persist refined positions to %s: %s", h5_p, exc)
+
+
 def _update_transient_summary_plots_for_candidate(
     cand: Dict[str, Any],
     ds_file: Path,
@@ -1537,6 +1730,8 @@ def _update_transient_summary_plots_for_candidate(
 
     found_plots.sort(key=_sort_key)
 
+    from fastducc.candidate_tools.position_fit import ALL_POS_REFINE_FIELDS
+
     ds_mtime = ds_file.stat().st_mtime if ds_file.exists() else 0.0
     cand_info = {
         "srcname": srcname,
@@ -1551,6 +1746,9 @@ def _update_transient_summary_plots_for_candidate(
         "width": target_width,
         "method": target_method,
     }
+    for pf_key in ALL_POS_REFINE_FIELDS:
+        if pf_key in cand:
+            cand_info[pf_key] = cand[pf_key]
 
     updated_any = False
     count = 0
@@ -1607,18 +1805,32 @@ def _extract_beam_batch_task(task_spec: Dict[str, Any]) -> Dict[str, Any]:
             })
             continue
 
+        ds_ra_t = float(cand.get("ds_ra_deg", cand["ra_deg"]))
+        ds_dec_t = float(cand.get("ds_dec_deg", cand["dec_deg"]))
+        ds_src_t = str(cand.get("ds_pos_source") or ("refined" if cand.get("pos_fit_ok") else "detection_fallback"))
+
         if (not overwrite) and out_file.is_file() and out_file.stat().st_size > 0:
-            plot_updated = False
-            if update_summary_plots and not dry_run:
-                plot_updated = _update_transient_summary_plots_for_candidate(cand, out_file)
-            msg = "exists" + (" (summary plot updated)" if plot_updated else "")
-            results.append({
-                "srcname": cand["srcname"],
-                "out_file": str(out_file),
-                "status": "EXISTS",
-                "message": msg,
-            })
-            continue
+            if _existing_ds_file_matches_position(out_file, ds_ra_t, ds_dec_t, ds_src_t):
+                plot_updated = False
+                if update_summary_plots and not dry_run:
+                    plot_updated = _update_transient_summary_plots_for_candidate(cand, out_file)
+                msg = "exists" + (" (summary plot updated)" if plot_updated else "")
+                results.append({
+                    "srcname": cand["srcname"],
+                    "out_file": str(out_file),
+                    "status": "EXISTS",
+                    "message": msg,
+                    "ds_ra_deg": ds_ra_t,
+                    "ds_dec_deg": ds_dec_t,
+                    "ds_pos_source": ds_src_t,
+                })
+                continue
+            logger.info(
+                "Invalidating cached .ds %s for %s: position mismatch or unrefined cache (target source=%s); re-extracting.",
+                out_file.name,
+                cand["srcname"],
+                ds_src_t,
+            )
 
         pending_cands.append(cand)
         if cand.get("target_id"):
@@ -1705,9 +1917,19 @@ def _extract_beam_batch_task(task_spec: Dict[str, Any]) -> Dict[str, Any]:
                 continue
 
             try:
+                ds_ra_c = float(cand.get("ds_ra_deg", cand["ra_deg"]))
+                ds_dec_c = float(cand.get("ds_dec_deg", cand["dec_deg"]))
+                ds_src_c = str(cand.get("ds_pos_source") or ("refined" if cand.get("pos_fit_ok") else "detection_fallback"))
                 if out_file not in written_files:
                     spec_copy = dict(spec_data)
                     spec_copy["cand_id"] = cand["srcname"]
+                    spec_copy["ds_ra_deg"] = ds_ra_c
+                    spec_copy["ds_dec_deg"] = ds_dec_c
+                    spec_copy["ds_pos_source"] = ds_src_c
+                    spec_copy["ra_det_deg"] = float(cand["ra_deg"])
+                    spec_copy["dec_det_deg"] = float(cand["dec_deg"])
+                    spec_copy["pos_fit_ok"] = bool(cand.get("pos_fit_ok", False))
+                    spec_copy["pos_fit_status"] = str(cand.get("pos_fit_status", ""))
                     extra_attrs = {"dm": float(cand.get("dm", 0.0))} if cand.get("dm") else {}
                     write_dynamic_spectrum_hdf5(
                         spec_data=spec_copy,
@@ -1727,6 +1949,9 @@ def _extract_beam_batch_task(task_spec: Dict[str, Any]) -> Dict[str, Any]:
                     "out_file": str(out_file),
                     "status": "OK",
                     "message": msg,
+                    "ds_ra_deg": ds_ra_c,
+                    "ds_dec_deg": ds_dec_c,
+                    "ds_pos_source": ds_src_c,
                 })
             except Exception as exc:
                 logger.error("Failed writing/plotting %s: %s", out_file, exc, exc_info=True)
@@ -1922,7 +2147,7 @@ def load_targets_from_catalogue(
         max_scan = str(row[col_scan]).strip().split(",")[0].split()[0] if col_scan else ""
         cand_method = str(row[col_method]).strip() if col_method else default_method
 
-        selected_rows.append({
+        entry_row: Dict[str, Any] = {
             "id": srcname,
             "source_id": sid,
             "srcname": srcname,
@@ -1936,7 +2161,20 @@ def load_targets_from_catalogue(
             "max_snr_width": max_width,
             "max_snr_scan_id": max_scan,
             "method": cand_method,
-        })
+        }
+        from fastducc.candidate_tools.position_fit import ALL_POS_REFINE_FIELDS, extract_pos_fit_dict
+
+        if any(k in tbl.colnames for k in ALL_POS_REFINE_FIELDS):
+            entry_row.update(extract_pos_fit_dict(row))
+        for aux_col in ("products_h5", "h5_index", "cutout_fits", "x", "y"):
+            if aux_col in tbl.colnames:
+                val = row[aux_col]
+                if val is not None and not np.ma.is_masked(val):
+                    s_val = str(val).strip()
+                    if s_val and s_val.lower() not in ("none", "nan", "--"):
+                        entry_row[aux_col] = val.item() if isinstance(val, np.generic) else val
+
+        selected_rows.append(entry_row)
 
     if any(math.isfinite(r["snr"]) for r in selected_rows):
         selected_rows.sort(
@@ -2165,6 +2403,14 @@ def extract_catalogue_from_ms(
         logger.info("No targets remain after catalogue filtering; nothing to extract.")
         return {}
 
+    fallback_h5: Optional[Path] = None
+    if isinstance(catalogue, (str, Path)):
+        cat_dir = Path(catalogue).resolve().parent
+        h5_matches = sorted(cat_dir.glob("*_consolidated_candidates.h5"))
+        if h5_matches:
+            fallback_h5 = h5_matches[0]
+    _ensure_refined_positions_for_targets(rows, fallback_h5=fallback_h5)
+
     target_out_dir = Path(out_dir).resolve() if out_dir is not None else None
     if target_out_dir is not None and not dry_run:
         target_out_dir.mkdir(parents=True, exist_ok=True)
@@ -2173,13 +2419,24 @@ def extract_catalogue_from_ms(
     pending_rows: List[Dict[str, Any]] = []
     for row in rows:
         cid = row["srcname"]
+        ds_ra = float(row["ds_ra_deg"])
+        ds_dec = float(row["ds_dec_deg"])
+        ds_src = str(row["ds_pos_source"])
         if target_out_dir is not None:
             out_file = target_out_dir / f"{cid}.ds"
-            if (not overwrite) and out_file.is_file() and out_file.stat().st_size > 0:
+            if (
+                (not overwrite)
+                and out_file.is_file()
+                and out_file.stat().st_size > 0
+                and _existing_ds_file_matches_position(out_file, ds_ra, ds_dec, ds_src)
+            ):
                 results[cid] = {
                     "cand_id": cid,
                     "ra_deg": row["ra_deg"],
                     "dec_deg": row["dec_deg"],
+                    "ds_ra_deg": ds_ra,
+                    "ds_dec_deg": ds_dec,
+                    "ds_pos_source": ds_src,
                     "dm": row["dm"],
                     "path": out_file,
                     "status": "EXISTS",
@@ -2192,12 +2449,22 @@ def extract_catalogue_from_ms(
                 "cand_id": cid,
                 "ra_deg": row["ra_deg"],
                 "dec_deg": row["dec_deg"],
+                "ds_ra_deg": ds_ra,
+                "ds_dec_deg": ds_dec,
+                "ds_pos_source": ds_src,
                 "dm": row["dm"],
                 "path": (target_out_dir / f"{cid}.ds") if target_out_dir is not None else None,
                 "status": "DRY_RUN",
             }
             if verbose:
-                logger.info("[DRY_RUN] %s (ra=%.5f, dec=%.5f) from %s", cid, row["ra_deg"], row["dec_deg"], ms_file.name)
+                logger.info(
+                    "[DRY_RUN] %s (ds_ra=%.5f, ds_dec=%.5f, source=%s) from %s",
+                    cid,
+                    ds_ra,
+                    ds_dec,
+                    ds_src,
+                    ms_file.name,
+                )
             continue
         pending_rows.append(row)
 
@@ -2211,7 +2478,9 @@ def extract_catalogue_from_ms(
         unique_targets: List[Dict[str, Any]] = []
         row_to_tid: List[Tuple[Dict[str, Any], str]] = []
         for row in batch:
-            coord_key = (round(row["ra_deg"], 5), round(row["dec_deg"], 5))
+            ds_ra = float(row["ds_ra_deg"])
+            ds_dec = float(row["ds_dec_deg"])
+            coord_key = (round(ds_ra, 5), round(ds_dec, 5))
             if coord_key in coord_map:
                 t_id = coord_map[coord_key]
             else:
@@ -2219,8 +2488,8 @@ def extract_catalogue_from_ms(
                 coord_map[coord_key] = t_id
                 unique_targets.append({
                     "id": t_id,
-                    "ra_deg": row["ra_deg"],
-                    "dec_deg": row["dec_deg"],
+                    "ra_deg": ds_ra,
+                    "dec_deg": ds_dec,
                 })
             row_to_tid.append((row, t_id))
 
@@ -2246,6 +2515,13 @@ def extract_catalogue_from_ms(
             )
             spec["cand_id"] = cid
             spec["status"] = "OK"
+            spec["ds_ra_deg"] = float(row["ds_ra_deg"])
+            spec["ds_dec_deg"] = float(row["ds_dec_deg"])
+            spec["ds_pos_source"] = str(row["ds_pos_source"])
+            spec["ra_det_deg"] = float(row["ra_deg"])
+            spec["dec_det_deg"] = float(row["dec_deg"])
+            spec["pos_fit_ok"] = bool(row.get("pos_fit_ok", False))
+            spec["pos_fit_status"] = str(row.get("pos_fit_status", ""))
 
             if target_out_dir is not None:
                 out_file = target_out_dir / f"{cid}.ds"
@@ -2385,6 +2661,15 @@ def batch_extract_catalogue(
         logger.info("No candidates remain after filtering; nothing to extract.")
         return {"completed": 0, "ok": 0, "exists": 0, "skipped": 0, "failed": 0, "results": []}
 
+    # Auto-discover consolidated HDF5 container next to catalogue for on-demand position fitting
+    fallback_h5_batch: Optional[Path] = None
+    h5_kind_matches = sorted(cat_path.parent.glob(f"*_obs_{kind}_consolidated_candidates.h5"))
+    if not h5_kind_matches:
+        h5_kind_matches = sorted(cat_path.parent.glob("*_consolidated_candidates.h5"))
+    if h5_kind_matches:
+        fallback_h5_batch = h5_kind_matches[0]
+    _ensure_refined_positions_for_targets(selected_rows, fallback_h5=fallback_h5_batch)
+
     beam_groups: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     for r in selected_rows:
         beam_groups[r["beam_name"]].append(r)
@@ -2418,7 +2703,9 @@ def batch_extract_catalogue(
                 out_name = f"{fieldname}.{sbid_lbl}.{beam_name}.combined_cand_{r['srcname']}.ds" if sbid_lbl else f"{fieldname}.{beam_name}.combined_cand_{r['srcname']}.ds"
                 out_file = target_out_dir / out_name
 
-                coord_key = (round(r["ra_deg"], 5), round(r["dec_deg"], 5))
+                ds_ra_r = float(r["ds_ra_deg"])
+                ds_dec_r = float(r["ds_dec_deg"])
+                coord_key = (round(ds_ra_r, 5), round(ds_dec_r, 5))
                 if coord_key in coord_map:
                     t_id = coord_map[coord_key]
                 else:
@@ -2426,8 +2713,8 @@ def batch_extract_catalogue(
                     coord_map[coord_key] = t_id
                     targets_to_extract.append({
                         "id": t_id,
-                        "ra_deg": r["ra_deg"],
-                        "dec_deg": r["dec_deg"],
+                        "ra_deg": ds_ra_r,
+                        "dec_deg": ds_dec_r,
                     })
 
                 c_entry = dict(r)
