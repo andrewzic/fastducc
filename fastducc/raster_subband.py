@@ -156,6 +156,7 @@ if HAS_NUMBA:
                 continue
 
             snap_wmax = np.float32(0.0)
+            snap_wsum = 0.0
             snap_nvalid = 0
 
             for bl in range(nbl):
@@ -193,6 +194,7 @@ if HAS_NUMBA:
 
                     wf = np.float32(sum_w)
                     snap_nvalid += 1
+                    snap_wsum += float(wf)
                     if wf > snap_wmax:
                         snap_wmax = wf
 
@@ -389,7 +391,7 @@ if HAS_NUMBA:
                 if use_snapshot_norm and snap_wmax > 0.0 and snap_nvalid > 0:
                     denom = float(snap_wmax)
                     if norm_div_mode == 1:
-                        denom *= float(snap_nvalid)
+                        denom = float(snap_wsum)
                     elif norm_div_mode == 2:
                         nbl_eff = max(1.0, float(snap_nvalid) / float(max(1, nsub_eff)))
                         denom *= nbl_eff
@@ -561,6 +563,7 @@ def _dedisperse_and_rasterise_subband_numpy(
             continue
 
         snap_wmax = 0.0
+        snap_wsum = 0.0
         snap_nvalid = 0
 
         for s in range(nsub_eff):
@@ -588,6 +591,7 @@ def _dedisperse_and_rasterise_subband_numpy(
                     continue
                 wf = np.float32(sum_w[bl])
                 snap_nvalid += 1
+                snap_wsum += float(wf)
                 if float(wf) > snap_wmax:
                     snap_wmax = float(wf)
                 vr_f = np.float32(sum_re[bl])
@@ -705,7 +709,7 @@ def _dedisperse_and_rasterise_subband_numpy(
                 if snap_wmax > 0.0 and snap_nvalid > 0:
                     denom = float(snap_wmax)
                     if norm_div_mode == 1:
-                        denom *= float(snap_nvalid)
+                        denom = float(snap_wsum)
                     elif norm_div_mode == 2:
                         nbl_eff = max(1.0, float(snap_nvalid) / float(max(1, nsub_eff)))
                         denom *= nbl_eff

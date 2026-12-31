@@ -50,6 +50,11 @@ except Exception:
     cupy_sparse = None  # type: ignore[assignment]
     HAS_CUPY_SPARSE = False
 
+from fastducc.gpu_c2r import (
+    annotate_nufft_candidate_powers,
+    apply_nufft_norm_fits_header,
+    compute_nufft_physical_normalisation,
+)
 from fastducc.ragged import RaggedDGAStore as FastduccRaggedDGAStore
 from fastducc.temporal_taper import (
     apply_temporal_taper_cpu,
@@ -666,6 +671,7 @@ def _run_stage234_gpu(
     inplace_preprocess: bool,
     gpu_store_to_release: Optional[Any],
     raster_mode: str = "",
+    store_attrs: Optional[Dict[str, Any]] = None,
     taper_window: str = "none",
     taper_mode: str = "scan",
     taper_alpha: float = 0.2,
@@ -764,6 +770,7 @@ def _run_stage234_gpu(
                         m_total,
                     )
 
+            taper_stats: Optional[Dict[str, Any]] = None
             if eff_taper_win != "none" and work_vis.size > 0:
                 taper_stats = apply_temporal_taper_gpu(
                     work_vis,
@@ -788,6 +795,39 @@ def _run_stage234_gpu(
                     taper_stats["rms_weight"],
                     taper_stats["zeroed_samples"],
                 )
+
+            norm_info = compute_nufft_physical_normalisation(
+                nx=nx,
+                ny=ny,
+                nv=nv,
+                nu=nu,
+                vis_times=d_vis_times,
+                dt=tsamp,
+                raster_mode=raster_mode,
+                taper_stats=taper_stats,
+                taper_window=eff_taper_win,
+                taper_mode=eff_taper_mode,
+                taper_alpha=float(taper_alpha),
+                taper_beta=float(taper_beta),
+                taper_gap_thresh_s=float(taper_gap_thresh_s),
+                taper_min_samples=int(taper_min_samples),
+                taper_normalise=True,
+                attrs=store_attrs,
+            )
+            c2r_scale = float(norm_info["scale"])
+            logger.info(
+                "  [DM=%.2f] NUFFT physical normalisation (GPU): scale=%.6g, N_t=%d, G_t=%.3f, "
+                "cf0=(%.4f, %.4f), taper=%s (ENBW=%.3f), conv=%s.",
+                dm_val,
+                c2r_scale,
+                int(norm_info["n_valid_times"]),
+                float(norm_info["temporal_gain"]),
+                float(norm_info["cf_u0"]),
+                float(norm_info["cf_v0"]),
+                str(norm_info["taper_window"]),
+                float(norm_info["taper_enbw"]),
+                str(norm_info["power_convention"]),
+            )
 
             t_stage2_start = time.time()
             d_v_idx = cp.ascontiguousarray(d_cell_uv[:, 0], dtype=cp.int32)
@@ -917,6 +957,7 @@ def _run_stage234_gpu(
                         workspace=ws,
                         corfunc_u=d_cfu,
                         corfunc_v=d_cfv,
+                        scale=c2r_scale,
                     )
                     if not use_vram_cube:
                         host_blk = cp.asnumpy(out_sub).astype(np.float32, copy=False)
@@ -976,6 +1017,15 @@ def _run_stage234_gpu(
             )
             t_stage4 = time.time() - t_stage4_start
 
+            if dets:
+                annotate_nufft_candidate_powers(
+                    dets,
+                    cube_for_stage4,
+                    fkeep=fkeep,
+                    kmin=int(kmin),
+                    norm_info=norm_info,
+                )
+
             if save_cube_path:
                 _save_power_cube_fits(
                     save_cube_path=save_cube_path,
@@ -990,6 +1040,7 @@ def _run_stage234_gpu(
                     fmin_hz=fmin_hz,
                     fmax_hz=fmax_hz,
                     dm_val=dm_val,
+                    norm_info=norm_info,
                 )
 
             if extract_products and dets:
@@ -1001,6 +1052,9 @@ def _run_stage234_gpu(
                         kmin=int(kmin),
                         cutout_size=int(cutout_size),
                         save_fullframes=bool(save_fullframes),
+                        corfunc_u=norm_info.get("rel_corfunc_u"),
+                        corfunc_v=norm_info.get("rel_corfunc_v"),
+                        norm_info=norm_info,
                     )
                 else:
                     cand_arrays = _extract_nufft_candidate_arrays(
@@ -1011,6 +1065,9 @@ def _run_stage234_gpu(
                         cutout_size=int(cutout_size),
                         save_fullframes=bool(save_fullframes),
                         cache_path=power_mmap_path,
+                        corfunc_u=norm_info.get("rel_corfunc_u"),
+                        corfunc_v=norm_info.get("rel_corfunc_v"),
+                        norm_info=norm_info,
                     )
             elif extract_products:
                 cand_arrays = []
@@ -1020,6 +1077,7 @@ def _run_stage234_gpu(
                 "max_snr_map": max_snr_map,
                 "best_freq_map": best_freq_map,
                 "cand_arrays": cand_arrays,
+                "norm_info": norm_info,
                 "timing": {
                     "stage2_3_s": float(t_stage23),
                     "stage4_s": float(t_stage4),
@@ -1100,6 +1158,7 @@ def _run_stage234_cpu(
     save_fullframes: bool,
     nthreads: int,
     raster_mode: str = "",
+    store_attrs: Optional[Dict[str, Any]] = None,
     taper_window: str = "none",
     taper_mode: str = "scan",
     taper_alpha: float = 0.2,
@@ -1166,6 +1225,7 @@ def _run_stage234_cpu(
 
     eff_taper_win = normalise_taper_window(taper_window)
     eff_taper_mode = normalise_taper_mode(taper_mode)
+    taper_stats: Optional[Dict[str, Any]] = None
     if eff_taper_win != "none" and vis_data.size > 0:
         taper_stats = apply_temporal_taper_cpu(
             vis_data,
@@ -1190,6 +1250,39 @@ def _run_stage234_cpu(
             taper_stats["rms_weight"],
             taper_stats["zeroed_samples"],
         )
+
+    norm_info = compute_nufft_physical_normalisation(
+        nx=nx,
+        ny=ny,
+        nv=nv,
+        nu=nu,
+        vis_times=vis_times,
+        dt=tsamp,
+        raster_mode=raster_mode,
+        taper_stats=taper_stats,
+        taper_window=eff_taper_win,
+        taper_mode=eff_taper_mode,
+        taper_alpha=float(taper_alpha),
+        taper_beta=float(taper_beta),
+        taper_gap_thresh_s=float(taper_gap_thresh_s),
+        taper_min_samples=int(taper_min_samples),
+        taper_normalise=True,
+        attrs=store_attrs,
+    )
+    c2r_scale = np.float32(norm_info["scale"])
+    logger.info(
+        "  [DM=%.2f] NUFFT physical normalisation (CPU): scale=%.6g, N_t=%d, G_t=%.3f, "
+        "cf0=(%.4f, %.4f), taper=%s (ENBW=%.3f), conv=%s.",
+        dm_val,
+        float(c2r_scale),
+        int(norm_info["n_valid_times"]),
+        float(norm_info["temporal_gain"]),
+        float(norm_info["cf_u0"]),
+        float(norm_info["cf_v0"]),
+        str(norm_info["taper_window"]),
+        float(norm_info["taper_enbw"]),
+        str(norm_info["power_convention"]),
+    )
 
     v_cos_t, v_sin_t = evaluate_ragged_temporal_nufft_batch(
         local_offsets=local_offsets,
@@ -1241,13 +1334,13 @@ def _run_stage234_cpu(
             dirty_cos = np.empty((b_curr, nv, grid_nu), dtype=np.float32)
             dirty_sin = np.empty((b_curr, nv, grid_nu), dtype=np.float32)
             dfft.c2r(
-                grid_cos, axes=(1, 2), lastsize=grid_nu, forward=False, inorm=2, out=dirty_cos, nthreads=c2r_threads
+                grid_cos, axes=(1, 2), lastsize=grid_nu, forward=False, inorm=0, out=dirty_cos, nthreads=c2r_threads
             )
             dfft.c2r(
-                grid_sin, axes=(1, 2), lastsize=grid_nu, forward=False, inorm=2, out=dirty_sin, nthreads=c2r_threads
+                grid_sin, axes=(1, 2), lastsize=grid_nu, forward=False, inorm=0, out=dirty_sin, nthreads=c2r_threads
             )
-            crop_cos = dirty_cos[:, idx_y[:, None], idx_x[None, :]]
-            crop_sin = dirty_sin[:, idx_y[:, None], idx_x[None, :]]
+            crop_cos = dirty_cos[:, idx_y[:, None], idx_x[None, :]] * c2r_scale
+            crop_sin = dirty_sin[:, idx_y[:, None], idx_x[None, :]] * c2r_scale
             power_blk = (crop_cos * crop_cos + crop_sin * crop_sin).astype(np.float32, copy=False)
             if deapod_2d_sq is not None:
                 power_blk = (power_blk * deapod_2d_sq[None, :, :]).astype(np.float32, copy=False)
@@ -1287,6 +1380,15 @@ def _run_stage234_cpu(
         )
         t_stage4 = time.time() - t_stage4_start
 
+        if dets:
+            annotate_nufft_candidate_powers(
+                dets,
+                mm_power,
+                fkeep=fkeep,
+                kmin=int(kmin),
+                norm_info=norm_info,
+            )
+
         if save_cube_path:
             _save_power_cube_fits(
                 save_cube_path=save_cube_path,
@@ -1297,6 +1399,7 @@ def _run_stage234_cpu(
                 fmin_hz=fmin_hz,
                 fmax_hz=fmax_hz,
                 dm_val=dm_val,
+                norm_info=norm_info,
             )
 
         if extract_products and dets:
@@ -1308,6 +1411,9 @@ def _run_stage234_cpu(
                 cutout_size=int(cutout_size),
                 save_fullframes=bool(save_fullframes),
                 cache_path=power_mmap_path,
+                corfunc_u=norm_info.get("rel_corfunc_u"),
+                corfunc_v=norm_info.get("rel_corfunc_v"),
+                norm_info=norm_info,
             )
         elif extract_products:
             cand_arrays = []
@@ -1317,6 +1423,7 @@ def _run_stage234_cpu(
             "max_snr_map": max_snr_map,
             "best_freq_map": best_freq_map,
             "cand_arrays": cand_arrays,
+            "norm_info": norm_info,
             "timing": {
                 "stage2_3_s": float(t_stage23),
                 "stage4_s": float(t_stage4),
@@ -1356,6 +1463,7 @@ def _save_power_cube_fits(
     fmin_hz: float,
     fmax_hz: float,
     dm_val: float,
+    norm_info: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Atomically serialise a 3D spin-frequency power cube FITS image."""
     from astropy.wcs import WCS
@@ -1376,7 +1484,7 @@ def _save_power_cube_fits(
     w3.wcs.cdelt[2] = float(df)
 
     hdr3 = w3.to_header()
-    hdr3["BUNIT"] = "arb"
+    apply_nufft_norm_fits_header(hdr3, norm_info, deapodised=False)
     hdr3["FMIN_HZ"] = float(fmin_hz)
     hdr3["FMAX_HZ"] = float(fmax_hz)
     hdr3["DM"] = float(dm_val)
@@ -1505,7 +1613,8 @@ def run_gpu_nufft_from_store(
             save_fullframes=bool(save_fullframes),
             inplace_preprocess=bool(inplace_preprocess),
             gpu_store_to_release=gpu_store if release_store else None,
-            raster_mode=str(merged_attrs.get("raster_mode", "")),
+            raster_mode=str(merged_attrs.get("raster_mode", merged_attrs.get("uv_mode", ""))),
+            store_attrs=merged_attrs,
             taper_window=str(taper_window),
             taper_mode=str(taper_mode),
             taper_alpha=float(taper_alpha),
@@ -1559,7 +1668,8 @@ def run_gpu_nufft_from_store(
         cutout_size=int(cutout_size),
         save_fullframes=bool(save_fullframes),
         nthreads=int(nthreads),
-        raster_mode=str(merged_attrs.get("raster_mode", "")),
+        raster_mode=str(merged_attrs.get("raster_mode", merged_attrs.get("uv_mode", ""))),
+        store_attrs=merged_attrs,
         taper_window=str(taper_window),
         taper_mode=str(taper_mode),
         taper_alpha=float(taper_alpha),

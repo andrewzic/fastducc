@@ -21,8 +21,9 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 import logging
+import math
 import threading
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -72,6 +73,11 @@ def resolve_halfplane_dims(nv: int, nu: Optional[int]) -> Tuple[int, int]:
     return grid_nu, u_half
 
 
+NUFFT_POWER_UNIT = "Jy2 beam-2"
+NUFFT_AMPLITUDE_UNIT = "Jy/beam"
+NUFFT_POWER_CONVENTION = "single_sided_peak"
+
+
 def compute_deapod_vectors(
     npix_x: int,
     npix_y: int,
@@ -87,13 +93,14 @@ def compute_deapod_vectors(
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     """
     Compute 1D separable DUCC deapodisation vectors ``(corfunc_u, corfunc_v)``
-    for ``raster_mode='wgridder'``, or ``(None, None)`` for nearest/bilinear modes.
+    for ``raster_mode`` in ``{'wgridder', 'ducc_wgridder', 'vis2grid'}``, or
+    ``(None, None)`` for nearest/bilinear modes.
 
     Returns ``cfu`` of shape ``(npix_x // 2 + 1,)`` and ``cfv`` of shape
     ``(npix_y // 2 + 1,)`` as ``float32`` arrays.
     """
     mode_norm = str(raster_mode).strip().lower()
-    if mode_norm not in ("wgridder", "ducc_wgridder"):
+    if mode_norm not in ("wgridder", "ducc_wgridder", "vis2grid"):
         return None, None
 
     from fastducc.gpu_raster import build_ducc_corfunc, eval_ducc_corfunc, select_ducc_kernel_params
@@ -117,6 +124,452 @@ def compute_deapod_vectors(
         cor_wgt,
     ).astype(np.float32)
     return cfu, cfv
+
+
+def extract_unique_times(
+    vis_times: Any,
+    *,
+    dt: Optional[float] = None,
+    max_exact_nnz: int = 500_000,
+) -> np.ndarray:
+    """
+    Extract sorted unique valid snapshot timestamps from a CPU or GPU 1D
+    ``vis_times`` array without excessive host memory copies.
+
+    For large arrays with a known regular sampling step ``dt > 0``, uses an
+    O(N) occupancy histogram binned at ``dt`` resolution so the unique snapshot
+    count and timestamps remain exact even for hundreds of millions of samples.
+    """
+    if vis_times is None:
+        return np.empty(0, dtype=np.float64)
+
+    is_gpu = HAS_CUPY and cp is not None and isinstance(vis_times, cp.ndarray)
+    nnz = int(vis_times.size)
+    if nnz == 0:
+        return np.empty(0, dtype=np.float64)
+
+    if nnz <= int(max_exact_nnz):
+        if is_gpu:
+            with cp.cuda.Device(int(vis_times.device.id)):
+                return cp.asnumpy(cp.unique(vis_times)).astype(np.float64, copy=False)
+        return np.unique(np.asarray(vis_times, dtype=np.float64).ravel())
+
+    dt_val = float(dt) if (dt is not None and float(dt) > 0.0) else 0.0
+    if dt_val > 0.0:
+        if is_gpu:
+            dev_id = int(vis_times.device.id)
+            with cp.cuda.Device(dev_id):
+                t_min = float(cp.min(vis_times).get())
+                t_max = float(cp.max(vis_times).get())
+                span = t_max - t_min
+                if span <= 0.0:
+                    return np.array([t_min], dtype=np.float64)
+                n_bins = int(round(span / dt_val)) + 1
+                if 1 <= n_bins <= 4_000_000:
+                    d_occ = cp.zeros(n_bins, dtype=cp.uint8)
+                    inv_dt = 1.0 / dt_val
+                    chunk = 16_000_000
+                    for i0 in range(0, nnz, chunk):
+                        idx = cp.rint((vis_times[i0 : i0 + chunk] - t_min) * inv_dt).astype(cp.int64)
+                        cp.clip(idx, 0, n_bins - 1, out=idx)
+                        d_occ[idx] = 1
+                    occ_h = cp.asnumpy(d_occ) > 0
+                    del d_occ
+                    return t_min + np.flatnonzero(occ_h).astype(np.float64) * dt_val
+                return cp.asnumpy(cp.unique(vis_times)).astype(np.float64, copy=False)
+
+        t_arr = np.asarray(vis_times, dtype=np.float64).ravel()
+        t_min = float(np.min(t_arr))
+        t_max = float(np.max(t_arr))
+        span = t_max - t_min
+        if span <= 0.0:
+            return np.array([t_min], dtype=np.float64)
+        n_bins = int(round(span / dt_val)) + 1
+        if 1 <= n_bins <= 4_000_000:
+            occ = np.zeros(n_bins, dtype=np.bool_)
+            inv_dt = 1.0 / dt_val
+            chunk = 4_000_000
+            for i0 in range(0, nnz, chunk):
+                idx = np.rint((t_arr[i0 : i0 + chunk] - t_min) * inv_dt).astype(np.int64)
+                np.clip(idx, 0, n_bins - 1, out=idx)
+                occ[idx] = True
+            return t_min + np.flatnonzero(occ).astype(np.float64) * dt_val
+        return np.unique(t_arr)
+
+    if is_gpu:
+        with cp.cuda.Device(int(vis_times.device.id)):
+            return cp.asnumpy(cp.unique(vis_times)).astype(np.float64, copy=False)
+    return np.unique(np.asarray(vis_times, dtype=np.float64).ravel())
+
+
+def compute_nufft_physical_normalisation(
+    *,
+    nx: int,
+    ny: int,
+    nv: int,
+    nu: Optional[int],
+    vis_times: Optional[Any] = None,
+    n_valid_times: Optional[int] = None,
+    dt: Optional[float] = None,
+    raster_mode: Optional[str] = None,
+    do_wgridding: Optional[bool] = None,
+    epsilon: Optional[float] = None,
+    sigma_min: float = 1.1,
+    sigma_max: float = 2.6,
+    supp: Optional[int] = None,
+    taper_stats: Optional[Dict[str, Any]] = None,
+    taper_window: str = "none",
+    taper_mode: str = "scan",
+    taper_alpha: float = 0.2,
+    taper_beta: float = 6.0,
+    taper_gap_thresh_s: float = 5.0,
+    taper_min_samples: int = 16,
+    taper_normalise: bool = True,
+    scan_segments: Optional[np.ndarray] = None,
+    convention: str = NUFFT_POWER_CONVENTION,
+    attrs: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Compute the exact physical normalisation factor for NUFFT periodicity
+    imaging so that dirty images are in ``Jy/beam`` and spectral powers are in
+    ``Jy^2 beam^-2`` (FITS ``BUNIT = 'Jy2 beam-2'``).
+
+    Normalisation convention (``convention='single_sided_peak'``, default):
+      For a point source at sky offset ``(l0, m0)`` with pure sinusoidal flux
+      modulation ``S(t) = A * cos(2*pi*f0*t + phi0)`` Jy (``0 < f0 < f_Nyq``)
+      gridded with natural per-snapshot visibility weight normalisation
+      ``W(t) = sum(w)``, unnormalised spatial inverse C2R FFT (``inorm=0`` on
+      CPU, ``norm='forward'`` on GPU), and unnormalised temporal NUFFT:
+        - Raw un-deapodised complex dirty amplitude at ``f0`` is
+          ``(A / 2) * G_t / (cfu[|dx|] * cfv[|dy|])``,
+          where ``G_t = sum_{j=0}^{N_t - 1} g(t_j)`` is the coherent sum of
+          applied temporal taper weights over the ``N_t`` valid snapshots.
+        - Multiplying the Stage 3 C2R output by the spatially constant scalar
+          ``scale = (sideband_factor / G_t) * cfu[0] * cfv[0]``
+          (with ``sideband_factor = 2.0`` for ``single_sided_peak`` or ``1.0``
+          for ``two_sided``) keeps Stage 4 local background estimation strictly
+          invariant (no corner gain ramp) while putting the phase centre into
+          exact physical units.
+        - Applying the relative 2D deapodisation factor
+          ``(cfu[|dx|] / cfu[0]) * (cfv[|dy|] / cfv[0])`` to extracted
+          candidate products (cutouts, full frames, 1D spectra, peak powers)
+          recovers exact ``A`` Jy/beam amplitude and ``A^2`` Jy^2 beam^-2
+          single-bin power (or ``A/2`` and ``(A/2)^2`` under ``two_sided``).
+    """
+    from fastducc.temporal_taper import (
+        compute_scan_taper_weights,
+        normalise_taper_mode,
+        normalise_taper_window,
+    )
+
+    conv = str(convention).strip().lower()
+    if conv not in ("single_sided_peak", "two_sided"):
+        raise ValueError(
+            f"Unsupported NUFFT power convention {convention!r}; expected 'single_sided_peak' or 'two_sided'."
+        )
+    sideband_factor = 2.0 if conv == "single_sided_peak" else 1.0
+
+    a = attrs or {}
+    grid_nu, _ = resolve_halfplane_dims(int(nv), nu)
+
+    eff_mode = str(
+        raster_mode
+        if (raster_mode is not None and str(raster_mode).strip() != "")
+        else (a.get("raster_mode") or a.get("uv_mode") or "")
+    ).strip().lower()
+    eff_do_wgridding = bool(
+        do_wgridding if do_wgridding is not None else a.get("do_wgridding", True)
+    )
+    eff_eps = float(epsilon if epsilon is not None else a.get("epsilon", 1e-5))
+    eff_dt = float(dt) if (dt is not None and float(dt) > 0.0) else (
+        float(a["tsamp"]) if ("tsamp" in a and float(a["tsamp"]) > 0.0) else None
+    )
+
+    cfu, cfv = compute_deapod_vectors(
+        npix_x=int(nx),
+        npix_y=int(ny),
+        grid_nu=int(grid_nu),
+        nv=int(nv),
+        raster_mode=eff_mode,
+        epsilon=eff_eps,
+        do_wgridding=eff_do_wgridding,
+        sigma_min=float(sigma_min),
+        sigma_max=float(sigma_max),
+        supp=supp,
+    )
+    cf_u0 = float(cfu[0]) if (cfu is not None and cfu.size > 0) else 1.0
+    cf_v0 = float(cfv[0]) if (cfv is not None and cfv.size > 0) else 1.0
+    rel_cfu = (cfu / np.float32(cf_u0)).astype(np.float32) if (cfu is not None and cf_u0 > 0.0) else None
+    rel_cfv = (cfv / np.float32(cf_v0)).astype(np.float32) if (cfv is not None and cf_v0 > 0.0) else None
+
+    t_unique: Optional[np.ndarray] = None
+    if vis_times is not None and int(getattr(vis_times, "size", 0)) > 0:
+        t_unique = extract_unique_times(vis_times, dt=eff_dt)
+        n_t = int(t_unique.size)
+    else:
+        n_t_raw = (
+            n_valid_times
+            if (n_valid_times is not None and int(n_valid_times) > 0)
+            else (a.get("n_valid_times") or a.get("total_planes") or 1)
+        )
+        n_t = max(1, int(n_t_raw))
+
+    t_stats = taper_stats or {}
+    eff_win = normalise_taper_window(t_stats.get("window", taper_window))
+    eff_tmode = normalise_taper_mode(t_stats.get("mode", taper_mode))
+    rms_w = float(t_stats.get("rms_weight", 1.0))
+    mean_w = float(t_stats.get("mean_weight", 1.0))
+    enbw = float(t_stats.get("enbw", 1.0))
+
+    if eff_win == "none":
+        temporal_gain = float(max(1, n_t))
+        rms_w = 1.0
+        mean_w = 1.0
+        enbw = 1.0
+    elif eff_tmode == "scan" and t_unique is not None and t_unique.size > 0:
+        w_u, u_stats = compute_scan_taper_weights(
+            t_unique,
+            window=eff_win,
+            alpha=float(taper_alpha),
+            beta=float(taper_beta),
+            gap_thresh_s=float(taper_gap_thresh_s),
+            dt=eff_dt,
+            min_samples=int(taper_min_samples),
+            normalise=False,
+            scan_segments=scan_segments,
+        )
+        sum_w_raw = float(np.sum(w_u, dtype=np.float64))
+        eff_rms = rms_w if (t_stats and rms_w > 0.0) else float(u_stats["rms_weight"])
+        if not t_stats:
+            rms_w = float(u_stats["rms_weight"])
+            mean_w = float(u_stats["mean_weight"])
+            enbw = float(u_stats["enbw"])
+        if taper_normalise and eff_rms > 0.0:
+            temporal_gain = sum_w_raw / eff_rms
+        else:
+            temporal_gain = sum_w_raw
+    else:
+        g_bar = (mean_w / rms_w) if (taper_normalise and rms_w > 0.0) else mean_w
+        temporal_gain = float(max(1, n_t)) * float(g_bar)
+
+    if not math.isfinite(temporal_gain) or temporal_gain <= 0.0:
+        temporal_gain = float(max(1, n_t))
+
+    amp_scale = (sideband_factor / temporal_gain) * cf_u0 * cf_v0
+
+    wsum_mean = float(a.get("wsum_mean", float("nan")))
+    wsum_total = float(a.get("wsum_total", float("nan")))
+
+    return {
+        "scale": float(amp_scale),
+        "power_scale": float(amp_scale * amp_scale),
+        "sideband_factor": float(sideband_factor),
+        "temporal_gain": float(temporal_gain),
+        "n_valid_times": int(n_t),
+        "taper_window": str(eff_win),
+        "taper_mode": str(eff_tmode),
+        "taper_enbw": float(enbw),
+        "taper_rms_w": float(rms_w),
+        "taper_mean_w": float(mean_w),
+        "wsum_mean": wsum_mean,
+        "wsum_total": wsum_total,
+        "cf_u0": float(cf_u0),
+        "cf_v0": float(cf_v0),
+        "corfunc_u": cfu,
+        "corfunc_v": cfv,
+        "rel_corfunc_u": rel_cfu,
+        "rel_corfunc_v": rel_cfv,
+        "raster_mode": eff_mode,
+        "do_wgridding": eff_do_wgridding,
+        "epsilon": eff_eps,
+        "power_unit": NUFFT_POWER_UNIT,
+        "amplitude_unit": NUFFT_AMPLITUDE_UNIT,
+        "power_convention": conv,
+        "cube_deapodised": False,
+    }
+
+
+def deapod_gain_at_pixel(
+    y: int,
+    x: int,
+    ny: int,
+    nx: int,
+    corfunc_u: Optional[np.ndarray],
+    corfunc_v: Optional[np.ndarray],
+) -> float:
+    """Return the separable 2D deapodisation amplitude gain at pixel ``(y, x)``."""
+    if corfunc_u is None or corfunc_v is None:
+        return 1.0
+    dx = abs(int(x) - (int(nx) // 2))
+    dy = abs(int(y) - (int(ny) // 2))
+    iu = min(dx, int(corfunc_u.size) - 1)
+    iv = min(dy, int(corfunc_v.size) - 1)
+    return float(corfunc_u[iu]) * float(corfunc_v[iv])
+
+
+def build_deapod_2d_patch(
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    ny: int,
+    nx: int,
+    corfunc_u: Optional[np.ndarray],
+    corfunc_v: Optional[np.ndarray],
+    *,
+    squared: bool = True,
+) -> Optional[np.ndarray]:
+    """
+    Build the 2D deapodisation multiplier patch over ``y in [y0, y1)`` and
+    ``x in [x0, x1)`` (squared for power images when ``squared=True``).
+    """
+    if corfunc_u is None or corfunc_v is None:
+        return None
+    if y1 <= y0 or x1 <= x0:
+        return np.ones((max(0, y1 - y0), max(0, x1 - x0)), dtype=np.float32)
+    dx = np.abs(np.arange(int(x0), int(x1), dtype=np.int64) - (int(nx) // 2))
+    dy = np.abs(np.arange(int(y0), int(y1), dtype=np.int64) - (int(ny) // 2))
+    np.clip(dx, 0, int(corfunc_u.size) - 1, out=dx)
+    np.clip(dy, 0, int(corfunc_v.size) - 1, out=dy)
+    gu = np.asarray(corfunc_u[dx], dtype=np.float32)
+    gv = np.asarray(corfunc_v[dy], dtype=np.float32)
+    patch = gv[:, None] * gu[None, :]
+    if squared:
+        patch = patch * patch
+    return patch.astype(np.float32, copy=False)
+
+
+def apply_nufft_norm_fits_header(
+    hdr: Any,
+    norm_info: Optional[Dict[str, Any]],
+    *,
+    deapodised: bool = False,
+) -> None:
+    """Populate physical unit and NUFFT normalisation metadata cards on a FITS header."""
+    hdr["BUNIT"] = (NUFFT_POWER_UNIT, "Physical spectral power unit (Jy^2 beam^-2)")
+    if not norm_info:
+        hdr["PWRCONV"] = (NUFFT_POWER_CONVENTION, "P=A^2 for A*cos(2*pi*f0*t); P_2sided=P/4")
+        hdr["DEAPOD"] = (bool(deapodised), "True if 2D spatial deapodisation applied")
+        return
+
+    conv = str(norm_info.get("power_convention", NUFFT_POWER_CONVENTION))
+    conv_comment = (
+        "P=A^2 for A*cos(2*pi*f0*t); P_2sided=P/4"
+        if conv == "single_sided_peak"
+        else "P=(A/2)^2 for A*cos(2*pi*f0*t); P_1sided=4*P"
+    )
+    hdr["PWRCONV"] = (conv[:18], conv_comment)
+    hdr["DEAPOD"] = (bool(deapodised), "True if 2D spatial deapodisation applied")
+    if "scale" in norm_info and math.isfinite(float(norm_info["scale"])):
+        hdr["SCALE"] = (float(norm_info["scale"]), "Stage-3 C2R amplitude scale factor")
+    if "n_valid_times" in norm_info:
+        hdr["NT_EFF"] = (int(norm_info["n_valid_times"]), "Number of valid unique time snapshots")
+    if "temporal_gain" in norm_info and math.isfinite(float(norm_info["temporal_gain"])):
+        hdr["TGAIN"] = (float(norm_info["temporal_gain"]), "Coherent temporal taper gain sum(g_t)")
+    if "taper_window" in norm_info:
+        hdr["TAPER"] = (str(norm_info["taper_window"])[:16], "Temporal taper window")
+    if "taper_mode" in norm_info:
+        hdr["TAPMODE"] = (str(norm_info["taper_mode"])[:16], "Temporal taper mode (scan or cell)")
+    if "taper_enbw" in norm_info and math.isfinite(float(norm_info["taper_enbw"])):
+        hdr["ENBW"] = (float(norm_info["taper_enbw"]), "Temporal taper equiv noise bandwidth")
+    if "cf_u0" in norm_info and math.isfinite(float(norm_info["cf_u0"])):
+        hdr["CFU0"] = (float(norm_info["cf_u0"]), "Phase-centre U deapodisation factor")
+    if "cf_v0" in norm_info and math.isfinite(float(norm_info["cf_v0"])):
+        hdr["CFV0"] = (float(norm_info["cf_v0"]), "Phase-centre V deapodisation factor")
+    wsum_mean = norm_info.get("wsum_mean")
+    if wsum_mean is not None and math.isfinite(float(wsum_mean)):
+        hdr["WSUM"] = (float(wsum_mean), "Mean per-snapshot visibility weight sum")
+    wsum_total = norm_info.get("wsum_total")
+    if wsum_total is not None and math.isfinite(float(wsum_total)):
+        hdr["SUMW"] = (float(wsum_total), "Total visibility weight sum across obs")
+
+
+def annotate_nufft_candidate_powers(
+    cands: Any,
+    cube_yx: Any,
+    fkeep: np.ndarray,
+    kmin: int,
+    *,
+    norm_info: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Populate deapodised physical power metrics (``peak_power_jy2``,
+    ``peak_amp_jy``, ``harm_power_jy2``, ``deapod_gain``, ``deapod_power_gain``,
+    and normalisation metadata) on each NUFFT candidate dict in place.
+
+    Supports both CPU (NumPy/memmap) and GPU (CuPy) cubes in either
+    ``(nkeep, ny, nx)`` or ``(ny, nx, nkeep)`` layout.
+    """
+    if not cands:
+        return
+    nkeep_f = int(len(fkeep))
+    if cube_yx.shape[0] == nkeep_f:
+        nkeep, ny, nx = (int(v) for v in cube_yx.shape)
+        layout_freq_first = True
+    else:
+        ny, nx, nkeep = (int(v) for v in cube_yx.shape)
+        layout_freq_first = False
+
+    rel_cfu = norm_info.get("rel_corfunc_u") if norm_info else None
+    rel_cfv = norm_info.get("rel_corfunc_v") if norm_info else None
+    p_unit = str(norm_info.get("power_unit", NUFFT_POWER_UNIT)) if norm_info else NUFFT_POWER_UNIT
+    p_conv = str(norm_info.get("power_convention", NUFFT_POWER_CONVENTION)) if norm_info else NUFFT_POWER_CONVENTION
+    is_gpu = HAS_CUPY and cp is not None and isinstance(cube_yx, cp.ndarray)
+
+    def _read_scalar(k_i: int, y_i: int, x_i: int) -> float:
+        val = cube_yx[k_i, y_i, x_i] if layout_freq_first else cube_yx[y_i, x_i, k_i]
+        return float(val.get()) if is_gpu else float(val)
+
+    for cand in cands:
+        y0 = int(cand["y"])
+        x0 = int(cand["x"])
+        k_idx = int(cand.get("k_idx", 0))
+        nharm_used = max(1, int(cand.get("nharm_used", 1)))
+
+        g_amp = deapod_gain_at_pixel(y0, x0, ny, nx, rel_cfu, rel_cfv)
+        g_pwr = g_amp * g_amp
+
+        peak_pwr = 0.0
+        harm_pwr = 0.0
+        if 0 <= y0 < ny and 0 <= x0 < nx and nkeep > 0:
+            k_res = max(0, min(nkeep - 1, k_idx))
+            raw_peak = _read_scalar(k_res, y0, x0)
+            if math.isfinite(raw_peak) and raw_peak > 0.0:
+                peak_pwr = raw_peak * g_pwr
+
+            raw_harm = 0.0
+            for m in range(1, nharm_used + 1):
+                idx_m = int(m * (int(kmin) + k_idx) - int(kmin))
+                if 0 <= idx_m < nkeep:
+                    v_m = _read_scalar(idx_m, y0, x0)
+                    if math.isfinite(v_m) and v_m > 0.0:
+                        raw_harm += v_m
+            harm_pwr = raw_harm * g_pwr
+
+        cand["peak_power_jy2"] = float(peak_pwr)
+        cand["peak_amp_jy"] = float(math.sqrt(max(0.0, peak_pwr)))
+        cand["harm_power_jy2"] = float(harm_pwr)
+        cand["deapod_gain"] = float(g_amp)
+        cand["deapod_power_gain"] = float(g_pwr)
+        cand["power_unit"] = p_unit
+        cand["power_convention"] = p_conv
+        if norm_info:
+            if "scale" in norm_info and math.isfinite(float(norm_info["scale"])):
+                cand["norm_scale"] = float(norm_info["scale"])
+            if "n_valid_times" in norm_info:
+                cand["n_valid_times"] = int(norm_info["n_valid_times"])
+            if "temporal_gain" in norm_info and math.isfinite(float(norm_info["temporal_gain"])):
+                cand["temporal_gain"] = float(norm_info["temporal_gain"])
+            if "taper_window" in norm_info:
+                cand["taper_window"] = str(norm_info["taper_window"])
+            if "taper_enbw" in norm_info and math.isfinite(float(norm_info["taper_enbw"])):
+                cand["taper_enbw"] = float(norm_info["taper_enbw"])
+            wsum_m = norm_info.get("wsum_mean")
+            if wsum_m is not None and math.isfinite(float(wsum_m)):
+                cand["wsum_mean"] = float(wsum_m)
+            wsum_t = norm_info.get("wsum_total")
+            if wsum_t is not None and math.isfinite(float(wsum_t)):
+                cand["wsum_total"] = float(wsum_t)
 
 
 def _require_cupy(device_id: int = 0) -> None:
@@ -728,8 +1181,17 @@ def sparse_active_to_dirty_cube_cpu(
 
 __all__ = [
     "HAS_CUPY",
+    "NUFFT_AMPLITUDE_UNIT",
+    "NUFFT_POWER_CONVENTION",
+    "NUFFT_POWER_UNIT",
     "HalfPlaneC2RWorkspace",
+    "annotate_nufft_candidate_powers",
+    "apply_nufft_norm_fits_header",
+    "build_deapod_2d_patch",
     "compute_deapod_vectors",
+    "compute_nufft_physical_normalisation",
+    "deapod_gain_at_pixel",
+    "extract_unique_times",
     "halfplane_grid_to_dirty_cube_cpu",
     "halfplane_grid_to_dirty_cube_gpu",
     "resolve_halfplane_dims",

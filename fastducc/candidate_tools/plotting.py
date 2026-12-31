@@ -1690,7 +1690,7 @@ def save_periodicity_candidate_summary(
             ax_full.plot([x], [y], marker=reticle(which="rt"), ms=39, mec="black", mew=3.0, mfc="none")
             ax_full.plot([x], [y], marker=reticle(which="rt"), ms=36, mec="white", mew=1.5, mfc="none")
             cb1 = fig.colorbar(im_full, ax=ax_full, orientation="horizontal", fraction=0.046, pad=0.10)
-            cb1.set_label("Folded Dirty Intensity")
+            cb1.set_label("Folded Dirty Intensity (Jy/beam)" if not is_nufft_mode else "NUFFT Harmonic Power (Jy² beam⁻²)")
             ax_full.set_title(f"Field @ P={period_s*1e3:.2f} ms ({f_hz:.4f} Hz, DM={dm_val:.2f})")
         else:
             ax_full = fig.add_subplot(gs[0, 1])
@@ -1726,7 +1726,7 @@ def save_periodicity_candidate_summary(
                 pos_fit=candidate,
             )
             cb2 = fig.colorbar(im_cut, ax=ax_cut, orientation="horizontal", fraction=0.046, pad=0.10)
-            cb2.set_label("Folded Dirty Intensity" if not is_nufft_mode else "NUFFT Spectral Power")
+            cb2.set_label("Folded Dirty Intensity (Jy/beam)" if not is_nufft_mode else "NUFFT Spectral Power (Jy² beam⁻²)")
             cut_title = f"On-Resonance Cutout (f={f_hz:.6f} Hz, S/N={snr_val:.2f})" if is_nufft_mode else f"On-Pulse Cutout (S/N={snr_val:.2f})"
             ax_cut.set_title(cut_title)
         else:
@@ -1757,7 +1757,7 @@ def save_periodicity_candidate_summary(
             ax_cut_off.plot([c_x], [c_y], marker=reticle(which="rt"), ms=39, mec="black", mew=3.0, mfc="none")
             ax_cut_off.plot([c_x], [c_y], marker=reticle(which="rt"), ms=36, mec="white", mew=1.5, mfc="none")
             cb3 = fig.colorbar(im_cut_off, ax=ax_cut_off, orientation="horizontal", fraction=0.046, pad=0.10)
-            cb3.set_label("Folded Dirty Intensity" if not is_nufft_mode else "NUFFT Spectral Power")
+            cb3.set_label("Folded Dirty Intensity (Jy/beam)" if not is_nufft_mode else "NUFFT Spectral Power (Jy² beam⁻²)")
             ax_cut_off.set_title("Off-Resonance Cutout" if is_nufft_mode else "Off-Pulse Cutout")
     
         # Bottom Row Left: Profile / Spectrum
@@ -1945,7 +1945,30 @@ def save_periodicity_candidate_summary(
         else:
             out_fits = f"{out_prefix}_cutout.fits"
         hdr = wcs_cut.to_header()
-        hdr["BUNIT"] = "JY/BEAM"
+        if is_nufft_mode:
+            hdr["BUNIT"] = ("Jy2 beam-2", "Physical spectral power unit (Jy^2 beam^-2)")
+            hdr["PWRCONV"] = (str(candidate.get("power_convention", "single_sided_peak"))[:18], "P=A^2 for A*cos(2*pi*f0*t); P_2sided=P/4")
+            hdr["DEAPOD"] = (True, "True if 2D spatial deapodisation applied")
+            for c_key, h_key in (
+                ("norm_scale", "SCALE"),
+                ("temporal_gain", "TGAIN"),
+                ("taper_enbw", "ENBW"),
+                ("wsum_mean", "WSUM"),
+                ("wsum_total", "SUMW"),
+                ("peak_power_jy2", "PEAKPWR"),
+                ("peak_amp_jy", "PEAKAMP"),
+                ("harm_power_jy2", "HARMPWR"),
+                ("deapod_gain", "DEAPGAIN"),
+            ):
+                val = candidate.get(c_key)
+                if val is not None and np.isfinite(float(val)):
+                    hdr[h_key] = float(val)
+            if candidate.get("n_valid_times") is not None:
+                hdr["NT_EFF"] = int(candidate["n_valid_times"])
+            if candidate.get("taper_window"):
+                hdr["TAPER"] = str(candidate["taper_window"])[:16]
+        else:
+            hdr["BUNIT"] = "Jy/beam"
         hdr["COMMENT"] = "Detection cutout frame from periodicity search"
         if ra_hms and dec_dms:
             hdr["OBJRA"] = str(ra_hms)
@@ -1982,7 +2005,26 @@ def save_periodicity_candidate_summary(
         else:
             out_fits_full = f"{out_prefix}_fullframe.fits"
         hdr_full = wcs_full.to_header()
-        hdr_full["BUNIT"] = "JY/BEAM"
+        if is_nufft_mode:
+            hdr_full["BUNIT"] = ("Jy2 beam-2", "Physical spectral power unit (Jy^2 beam^-2)")
+            hdr_full["PWRCONV"] = (str(candidate.get("power_convention", "single_sided_peak"))[:18], "P=A^2 for A*cos(2*pi*f0*t); P_2sided=P/4")
+            hdr_full["DEAPOD"] = (True, "True if 2D spatial deapodisation applied")
+            for c_key, h_key in (
+                ("norm_scale", "SCALE"),
+                ("temporal_gain", "TGAIN"),
+                ("taper_enbw", "ENBW"),
+                ("wsum_mean", "WSUM"),
+                ("wsum_total", "SUMW"),
+            ):
+                val = candidate.get(c_key)
+                if val is not None and np.isfinite(float(val)):
+                    hdr_full[h_key] = float(val)
+            if candidate.get("n_valid_times") is not None:
+                hdr_full["NT_EFF"] = int(candidate["n_valid_times"])
+            if candidate.get("taper_window"):
+                hdr_full["TAPER"] = str(candidate["taper_window"])[:16]
+        else:
+            hdr_full["BUNIT"] = "Jy/beam"
         hdr_full["COMMENT"] = "Full detection frame from periodicity imaging"
         if ra_hms and dec_dms:
             hdr_full["OBJRA"] = str(ra_hms)
@@ -2008,7 +2050,12 @@ def save_periodicity_candidate_summary(
             "dm": float(dm_val),
             "snr": float(snr_val),
             "srcname": str(srcname),
+            "power_unit": str(candidate.get("power_unit", "Jy2 beam-2")),
+            "power_convention": str(candidate.get("power_convention", "single_sided_peak")),
         }
+        for p_key in ("peak_power_jy2", "peak_amp_jy", "harm_power_jy2", "deapod_gain", "norm_scale", "taper_enbw"):
+            if candidate.get(p_key) is not None and np.isfinite(float(candidate[p_key])):
+                np_save_dict[p_key] = float(candidate[p_key])
         if spectrum_freqs is not None:
             np_save_dict["fkeep"] = spectrum_freqs.astype(np.float64)
             np_save_dict["freqs"] = spectrum_freqs.astype(np.float64)
