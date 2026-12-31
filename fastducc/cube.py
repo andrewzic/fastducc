@@ -1262,6 +1262,10 @@ def grid_ms_to_zarr(
         os.makedirs(fragments_dir, exist_ok=True)
         common_attrs = {
             "format": "ragged_csr",
+            "raster_mode": "wgridder",
+            "uv_mode": "vis2grid",
+            "do_wgridding": bool(do_wgridding),
+            "epsilon": float(epsilon),
             "tsamp": float(time_info["dt_nominal"]),
             "t0": float(time_info["grid_times"][0]),
             "du": float(1.0 / (npix_x * pix_rad)),
@@ -1276,6 +1280,7 @@ def grid_ms_to_zarr(
             "dm": float(dm),
             "hermitian_half": bool(uv_hermitian_half),
             "total_planes": int(total_planes),
+            "n_valid_times": int(total_frames),
             "m_total": int(m_total),
         }
         target_chunks = (min(512, m_total), chunk_size)
@@ -1298,6 +1303,10 @@ def grid_ms_to_zarr(
 
         root_grp.attrs.update({
             "format": "direct_dga",
+            "raster_mode": "wgridder",
+            "uv_mode": "vis2grid",
+            "do_wgridding": bool(do_wgridding),
+            "epsilon": float(epsilon),
             "tsamp": float(time_info["dt_nominal"]),
             "t0": float(time_info["grid_times"][0]),
             "du": float(1.0 / (npix_x * pix_rad)),
@@ -1312,6 +1321,7 @@ def grid_ms_to_zarr(
             "dm": float(dm),
             "hermitian_half": bool(uv_hermitian_half),
             "total_planes": int(total_planes),
+            "n_valid_times": int(total_frames),
             "m_total": int(m_total),
         })
         target_chunks = dga_chunks
@@ -1331,6 +1341,10 @@ def grid_ms_to_zarr(
             dtype=np.complex64,
         )
         z_arr.attrs.update({
+            "raster_mode": "wgridder",
+            "uv_mode": "vis2grid",
+            "do_wgridding": bool(do_wgridding),
+            "epsilon": float(epsilon),
             "tsamp": float(time_info["dt_nominal"]),
             "t0": float(time_info["grid_times"][0]),
             "du": float(1.0 / (npix_x * pix_rad)),
@@ -1345,6 +1359,7 @@ def grid_ms_to_zarr(
             "dm": float(dm),
             "hermitian_half": bool(uv_hermitian_half),
             "total_planes": int(total_planes),
+            "n_valid_times": int(total_frames),
         })
 
     chan_freq = None

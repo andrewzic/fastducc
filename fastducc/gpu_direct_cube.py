@@ -1112,6 +1112,8 @@ def _build_common_attrs(
     nsubbands: int = 1,
     do_wgridding: bool = True,
     flip_v: bool = True,
+    epsilon: float = 1e-5,
+    normalise_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     time_info = meta["time_info"]
     return {
@@ -1121,6 +1123,8 @@ def _build_common_attrs(
         "dedisp_mode": str(dedisp_mode),
         "nsubbands": int(nsubbands),
         "do_wgridding": bool(do_wgridding),
+        "epsilon": float(epsilon),
+        "normalise_mode": str(normalise_mode) if normalise_mode is not None else "auto",
         "flip_v": bool(flip_v),
         "tsamp": float(time_info["dt_nominal"]),
         "t0": float(time_info["grid_times"][0]),
@@ -1246,6 +1250,8 @@ def _stream_gpu(
         nsubbands=nsubbands,
         do_wgridding=bool((wgridder_kwargs or {}).get("do_wgridding", True)),
         flip_v=bool((wgridder_kwargs or {}).get("flip_v", True)),
+        epsilon=float((wgridder_kwargs or {}).get("epsilon", 1e-5)),
+        normalise_mode=(wgridder_kwargs or {}).get("normalise_mode"),
     )
 
     with cp.cuda.Device(int(device_id)):
@@ -1348,6 +1354,8 @@ def _stream_gpu(
         chunk_times_pool = cp.cuda.MemoryPool()
         io_wait_s = t_prescan
         gpu_compute_s = 0.0
+        wsum_total_acc = 0.0
+        wsum_snaps_acc = 0
 
         table_cache: Dict[str, Any] = {}
 
@@ -1403,6 +1411,7 @@ def _stream_gpu(
             shift_samps: float,
             already_shifted: bool = False,
         ) -> None:
+            nonlocal wsum_total_acc, wsum_snaps_acc
             if nt_emit <= 0:
                 return
             if (not already_shifted) and regularize_time and abs(shift_samps) > 1e-7 and shift_domain == "native":
@@ -1414,6 +1423,14 @@ def _stream_gpu(
                 w_uvw = _shift_time_series_gpu(d_uvw_stage, shift_samps, method=shift_method, axis=-1)
             else:
                 w_vis, w_wgt, w_uvw = d_vis_stage, d_wgt_stage, d_uvw_stage
+
+            snap_w = cp.sum(cp.maximum(w_wgt[:, :, :nt_emit], np.float32(0.0)), axis=(0, 1), dtype=cp.float64)
+            snap_w_pos = snap_w > 0.0
+            n_pos = int(cp.count_nonzero(snap_w_pos).get())
+            if n_pos > 0:
+                wsum_total_acc += float(cp.sum(snap_w).get())
+                wsum_snaps_acc += n_pos
+            del snap_w, snap_w_pos
 
             if dedisp_mode == "subbanded":
                 mode_id = _normalise_mode(mode)
@@ -1702,8 +1719,18 @@ def _stream_gpu(
             del d_vis_tail_pool, d_wgt_tail_pool, d_uvw_tail_pool
             del d_flat_indices
 
+        if wsum_snaps_acc > 0:
+            common_attrs["wsum_total"] = float(wsum_total_acc)
+            common_attrs["wsum_mean"] = float(wsum_total_acc / float(wsum_snaps_acc))
+            common_attrs["n_valid_times"] = int(wsum_snaps_acc)
+
         # 3. Consolidate completely in VRAM (zero intermediate .csr.bin files)
-        t_cons0 = time.time()
+        if wsum_snaps_acc > 0:
+        common_attrs["wsum_total"] = float(wsum_total_acc)
+        common_attrs["wsum_mean"] = float(wsum_total_acc / float(wsum_snaps_acc))
+        common_attrs["n_valid_times"] = int(wsum_snaps_acc)
+
+    t_cons0 = time.time()
         cp.cuda.get_current_stream().synchronize()
         cp.get_default_memory_pool().free_all_blocks()
         try:
@@ -1955,6 +1982,8 @@ def _stream_cpu(
         nsubbands=nsubbands,
         do_wgridding=bool((wgridder_kwargs or {}).get("do_wgridding", True)),
         flip_v=bool((wgridder_kwargs or {}).get("flip_v", True)),
+        epsilon=float((wgridder_kwargs or {}).get("epsilon", 1e-5)),
+        normalise_mode=(wgridder_kwargs or {}).get("normalise_mode"),
     )
 
     chunks, max_chunk_rows, total_rows = _plan_streaming_chunks(
@@ -2002,6 +2031,8 @@ def _stream_cpu(
     table_cache: Dict[str, Any] = {}
     io_s = t_prescan
     compute_s = 0.0
+    wsum_total_acc = 0.0
+    wsum_snaps_acc = 0
 
     cur_block_idx = -1
     tail_vis: Optional[np.ndarray] = None
@@ -2018,6 +2049,7 @@ def _stream_cpu(
         shift_samps: float,
         already_shifted: bool = False,
     ) -> None:
+        nonlocal wsum_total_acc, wsum_snaps_acc
         if nt_emit <= 0:
             return
         if (not already_shifted) and regularize_time and abs(shift_samps) > 1e-7 and shift_domain == "native":
@@ -2029,6 +2061,12 @@ def _stream_cpu(
             w_uvw = timeshift.shift_time_series(uvw_in, shift_samps, method=shift_method, axis=-1)
         else:
             w_vis, w_wgt, w_uvw = vis_in, wgt_in, uvw_in
+
+        snap_w = np.sum(np.maximum(w_wgt[:, :, :nt_emit], np.float32(0.0)), axis=(0, 1), dtype=np.float64)
+        n_pos = int(np.count_nonzero(snap_w > 0.0))
+        if n_pos > 0:
+            wsum_total_acc += float(np.sum(snap_w))
+            wsum_snaps_acc += n_pos
 
         if dedisp_mode == "subbanded":
             mode_id = _normalise_mode(mode)
@@ -2250,6 +2288,11 @@ def _stream_cpu(
         if close_errs:
             err_msgs = "; ".join(f"{p}: {e}" for p, e in close_errs)
             logger.warning("Errors while closing casacore tables in _stream_cpu: %s", err_msgs)
+
+    if wsum_snaps_acc > 0:
+        common_attrs["wsum_total"] = float(wsum_total_acc)
+        common_attrs["wsum_mean"] = float(wsum_total_acc / float(wsum_snaps_acc))
+        common_attrs["n_valid_times"] = int(wsum_snaps_acc)
 
     t_cons0 = time.time()
     host_store = _consolidate_host_chunks_in_memory(
@@ -3303,7 +3346,12 @@ def iter_ms_to_ragged_csr_subbanded(
                 for j_dm in range(n_fine_bin):
                     dm_val = fine_dms_bin[j_dm]
                     dm_idx_val = fine_ids_bin[j_dm]
-                    t_cons0 = time.time()
+                    if wsum_snaps_acc > 0:
+        common_attrs["wsum_total"] = float(wsum_total_acc)
+        common_attrs["wsum_mean"] = float(wsum_total_acc / float(wsum_snaps_acc))
+        common_attrs["n_valid_times"] = int(wsum_snaps_acc)
+
+    t_cons0 = time.time()
                     common_attrs = _build_common_attrs(
                         meta=meta,
                         geom=geom,

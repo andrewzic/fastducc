@@ -648,6 +648,7 @@ class CandidateHDF5Writer:
         is_consolidated: bool = False,
         compression: Optional[str] = "lzf",
         compression_opts: Optional[int] = None,
+        extra_attrs: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.dest_path = Path(dest_path)
         self.dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -666,6 +667,7 @@ class CandidateHDF5Writer:
         self.is_consolidated = bool(is_consolidated)
         self.compression = compression
         self.compression_opts = compression_opts
+        self.extra_attrs = dict(extra_attrs) if extra_attrs else {}
 
         if freqs_hz is not None and np.asarray(freqs_hz).size > 0:
             self.freqs_hz: Optional[np.ndarray] = np.ascontiguousarray(freqs_hz, dtype=np.float64).ravel()
@@ -715,6 +717,19 @@ class CandidateHDF5Writer:
         f.attrs["npix_y"] = self.npix_y
         f.attrs["n_freq"] = self.n_freq
         f.attrs["n_candidates"] = 0
+        f.attrs["bunit"] = "Jy2 beam-2" if self.method == "nufft" else "Jy/beam"
+        if self.method == "nufft":
+            f.attrs["power_convention"] = "single_sided_peak"
+            f.attrs["deapodised"] = True
+        for attr_k, attr_v in self.extra_attrs.items():
+            if attr_v is None:
+                continue
+            if isinstance(attr_v, (np.generic,)):
+                attr_v = attr_v.item()
+            if isinstance(attr_v, float) and not np.isfinite(attr_v):
+                continue
+            if isinstance(attr_v, (str, int, float, bool)):
+                f.attrs[str(attr_k)] = attr_v
 
         ckw = self._comp_kwargs()
 
@@ -2990,8 +3005,37 @@ def materialize_candidate_products_from_h5(
             else:
                 stem = f"{src}_{beam}_dm{dm:.2f}_{method}"
 
+        root_attrs = dict(rdr._h5.attrs) if getattr(rdr, "_h5", None) is not None else {}
+
         def _make_hdr(is_off: bool = False) -> fits.Header:
             hdr = wcs_cut.to_header() if wcs_cut is not None else fits.Header()
+            if method == "nufft":
+                hdr["BUNIT"] = ("Jy2 beam-2", "Physical spectral power unit (Jy^2 beam^-2)")
+                conv = str(meta.get("power_convention", root_attrs.get("power_convention", "single_sided_peak")))
+                hdr["PWRCONV"] = (conv[:18], "P=A^2 for A*cos(2*pi*f0*t); P_2sided=P/4")
+                hdr["DEAPOD"] = (True, "True if 2D spatial deapodisation applied")
+                for c_key, h_key, h_cmt in (
+                    ("norm_scale", "SCALE", "Stage-3 C2R amplitude scale factor"),
+                    ("temporal_gain", "TGAIN", "Coherent temporal taper gain sum(g_t)"),
+                    ("taper_enbw", "ENBW", "Temporal taper equiv noise bandwidth"),
+                    ("wsum_mean", "WSUM", "Mean per-snapshot visibility weight sum"),
+                    ("wsum_total", "SUMW", "Total visibility weight sum across obs"),
+                    ("peak_power_jy2", "PEAKPWR", "Deapodised single-bin peak power (Jy^2 beam^-2)"),
+                    ("peak_amp_jy", "PEAKAMP", "Deapodised sinusoidal peak amplitude (Jy/beam)"),
+                    ("harm_power_jy2", "HARMPWR", "Deapodised harmonic-summed power (Jy^2 beam^-2)"),
+                    ("deapod_gain", "DEAPGAIN", "Relative spatial deapodisation amplitude gain"),
+                ):
+                    val = meta.get(c_key, root_attrs.get(c_key))
+                    if val is not None and np.isfinite(float(val)):
+                        hdr[h_key] = (float(val), h_cmt)
+                nt_v = meta.get("n_valid_times", root_attrs.get("n_valid_times"))
+                if nt_v is not None:
+                    hdr["NT_EFF"] = (int(nt_v), "Number of valid unique time snapshots")
+                tw_v = meta.get("taper_window", root_attrs.get("taper_window"))
+                if tw_v:
+                    hdr["TAPER"] = (str(tw_v)[:16], "Temporal taper window")
+            else:
+                hdr["BUNIT"] = ("Jy/beam", "Physical flux density unit (Jy/beam)")
             hdr["SRCNAME"] = str(rec.srcname)[:68]
             hdr["SNR"] = float(rec.snr) if np.isfinite(rec.snr) else 0.0
             hdr["DM"] = float(rec.dm) if np.isfinite(rec.dm) else 0.0
